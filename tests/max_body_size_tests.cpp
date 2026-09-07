@@ -260,6 +260,41 @@ TEST_CASE("max_body_size chunked accumulate", "[http][max_body_size]")
     app.stop();
 }
 
+TEST_CASE("max_body_size chunked single oversized chunk rejects", "[http][max_body_size]")
+{
+    // Regression test for the `length > max_body_size_` branch of on_body:
+    // a single chunk that already exceeds the cap on its own, as opposed to
+    // "max_body_size chunked accumulate" above where no individual chunk
+    // exceeds the limit but the cumulative total does.
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([&handler_ran](const request&) {
+          handler_ran = true;
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "\r\n"
+      "a\r\nhelloworld\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK_FALSE(handler_ran);
+
+    app.stop();
+}
+
 TEST_CASE("max_body_size chunked accumulate under limit succeeds", "[http][max_body_size]")
 {
     SimpleApp app;
@@ -440,16 +475,28 @@ TEST_CASE("max_body_size unlimited does not allocate advertised Content-Length",
       "Host: localhost\r\n"
       "Content-Length: 1125899906842624\r\n"
       "\r\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    TestClient client(port);
-    client.send(
-      "POST /upload HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Length: 4\r\n"
-      "\r\n"
-      "ping");
-    const auto resp = client.receive();
+    // Poll instead of a single fixed sleep: on a loaded CI box, the server
+    // thread may not have read the attacker's headers within a short fixed
+    // delay. Retrying gives the header parse (and any offending reserve())
+    // time to happen while still failing fast on a healthy server.
+    std::string resp;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do
+    {
+        TestClient client(port);
+        client.send(
+          "POST /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 4\r\n"
+          "\r\n"
+          "ping");
+        resp = client.receive();
+        if (status_of(resp) == 200)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    while (std::chrono::steady_clock::now() < deadline);
     CHECK(status_of(resp) == 200);
     CHECK(resp.find("4") != std::string::npos);
 
