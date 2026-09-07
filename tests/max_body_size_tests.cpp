@@ -557,6 +557,51 @@ TEST_CASE("max_body_size over-limit upload can still be written and the 413 read
     app.stop();
 }
 
+TEST_CASE("max_body_size 413 lingers instead of closing even with a small stream_threshold", "[http][max_body_size]")
+{
+    // Regression test: complete_request() has two response-writing paths,
+    // chosen by stream_threshold(), and do_write_general()'s streamed branch
+    // used to shut the socket down outright once close_connection_ was set -
+    // including for the 413 response itself - racing ahead of do_read()'s
+    // linger_close() drain. The default-sized threshold (1 MiB) never routes
+    // a small 413 body through the streamed path, so the race was latent
+    // unless an app set a small stream_threshold(); this pins it down
+    // explicitly.
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+    app.stream_threshold(1); // force even the tiny 413 body through the streamed path
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([&handler_ran](const request& req) {
+          handler_ran = true;
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+    // Headers only, declaring a body well over the cap that the client sends next.
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 5000000\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK_FALSE(handler_ran);
+
+    // The client can still write its whole declared body without the write
+    // failing (broken pipe / connection reset), because the server drains
+    // instead of closing on unread bytes.
+    const std::string payload(5'000'000, 'x');
+    REQUIRE_NOTHROW(client.send(payload));
+
+    app.stop();
+}
+
 TEST_CASE("max_body_size small over-limit response does not leak the connection", "[http][max_body_size]")
 {
     // Regression test: a 413 for a body small enough to use the sync write

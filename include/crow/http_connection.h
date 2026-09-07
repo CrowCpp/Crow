@@ -398,7 +398,10 @@ namespace crow
                     is.read(buf, sizeof(buf));
                 }
             }
-            if (close_connection_)
+            // A 413 response leaves the read side open for do_read()'s
+            // linger_close() to drain instead of closing here, so a peer still
+            // mid-upload isn't RST'd before it reads the response.
+            if (close_connection_ && !payload_too_large_)
             {
                 adaptor_.shutdown_readwrite();
                 adaptor_.close();
@@ -408,7 +411,13 @@ namespace crow
             res.end();
             res.clear();
             buffers_.clear();
-            parser_.clear();
+            // See the matching comment in do_write_sync(): a 413 is written while
+            // the llhttp callback that triggered the reject is still on the stack,
+            // so clearing the parser here would reenter it mid-message.
+            if (!payload_too_large_)
+            {
+                parser_.clear();
+            }
         }
 
         void do_write_general()
@@ -454,7 +463,9 @@ namespace crow
                         transferred += to_transfer;
                     }
                 }
-                if (close_connection_)
+                // See the matching comment in do_write_static(): leave the
+                // close to do_read()'s linger_close() on a 413.
+                if (close_connection_ && !payload_too_large_)
                 {
                     adaptor_.shutdown_readwrite();
                     adaptor_.close();
@@ -464,7 +475,11 @@ namespace crow
                 res.end();
                 res.clear();
                 buffers_.clear();
-                parser_.clear();
+                // See do_write_sync(): don't reenter the parser mid-message.
+                if (!payload_too_large_)
+                {
+                    parser_.clear();
+                }
             }
         }
 
