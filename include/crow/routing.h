@@ -770,6 +770,10 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
     constexpr size_t RULE_SPECIAL_REDIRECT_SLASH = 1;
 
+    /// Number of reserved rule_index slots (0 = not-found, 1 = RULE_SPECIAL_REDIRECT_SLASH).
+    /// PerMethod::rules preallocates exactly this many slots, so real rules start at this index.
+    constexpr size_t RULE_SPECIAL_COUNT = RULE_SPECIAL_REDIRECT_SLASH + 1;
+
     /// A search tree.
     class Trie
     {
@@ -1906,7 +1910,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         /// A matched rule uses its override when set, otherwise `app_default`.
         uint64_t effective_max_body_size(const routing_handle_result& found, uint64_t app_default) const
         {
-            if (found.catch_all || found.rule_index <= RULE_SPECIAL_REDIRECT_SLASH)
+            if (found.catch_all || found.rule_index < RULE_SPECIAL_COUNT)
                 return app_default;
             if (found.method >= HTTPMethod::InternalMethodCount)
                 return app_default;
@@ -1958,7 +1962,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             // rule index 0, 1 has special meaning; preallocate it to avoid duplication.
             PerMethod():
-              rules(2) {}
+              rules(RULE_SPECIAL_COUNT) {}
         };
         std::array<PerMethod, static_cast<int>(HTTPMethod::InternalMethodCount)> per_methods_;
         std::vector<std::unique_ptr<BaseRule>> all_rules_;

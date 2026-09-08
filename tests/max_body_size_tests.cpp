@@ -60,7 +60,7 @@ namespace
         const auto length_pos = data.find("Content-Length:", status_line);
         if (length_pos == std::string::npos || length_pos > header_end)
             return true;
-        const auto length = static_cast<std::size_t>(std::stoul(data.substr(length_pos + 15)));
+        const auto length = static_cast<std::size_t>(std::stoull(data.substr(length_pos + 15)));
         return data.size() >= header_end + 4 + length;
     }
 
@@ -355,6 +355,46 @@ TEST_CASE("max_body_size per-route override", "[http][max_body_size]")
         client.send(
           "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
         CHECK(status_of(client.receive()) == 200);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size per-route override on the first registered route", "[http][max_body_size]")
+{
+    // Regression test: rule_index 0 and 1 are reserved for "not found" and
+    // RULE_SPECIAL_REDIRECT_SLASH (see RULE_SPECIAL_COUNT in routing.h). The
+    // very first real route registered for a method must still get its own
+    // override rather than being mistaken for one of those special indices.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/first")
+      .methods("POST"_method)
+      .max_body_size(32)([](const request& req) {
+          return req.body;
+      });
+    CROW_ROUTE(app, "/second")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const std::string payload(16, 'A');
+    {
+        TestClient client(port);
+        client.send(
+          "POST /first HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 200);
+    }
+    {
+        TestClient client(port);
+        client.send(
+          "POST /second HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 413);
     }
 
     app.stop();
