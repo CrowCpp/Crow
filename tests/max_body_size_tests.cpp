@@ -729,11 +729,14 @@ TEST_CASE("max_body_size small over-limit response does not leak the connection"
     app.stop();
 }
 
-TEST_CASE("max_body_size does not apply to an unmatched HEAD/OPTIONS request", "[http][max_body_size]")
+TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][max_body_size]")
 {
-    // Documented exemption: an unmatched HEAD or OPTIONS request is answered
-    // (404/204) before headers finish parsing and before the max_body_size
-    // check runs, so an over-limit advertised length must not turn into a 413.
+    // Regression test: handle_initial() used to answer an unmatched HEAD or
+    // OPTIONS with a bare 404 at URL time, before headers even finished
+    // parsing, so the max_body_size check never ran - risking an RST on a
+    // peer still mid-upload instead of a 413 + drain. Unmatched HEAD/OPTIONS
+    // now defer via found->catch_all, just like an unmatched POST/other
+    // method, so the cap and linger-drain apply here too.
     SimpleApp app;
     app.max_body_size(8);
 
@@ -748,7 +751,19 @@ TEST_CASE("max_body_size does not apply to an unmatched HEAD/OPTIONS request", "
           "Host: localhost\r\n"
           "Content-Length: 100\r\n"
           "\r\n");
-        CHECK(status_of(client.receive()) == 404);
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 413);
+        CHECK(resp.find("Connection: close") != std::string::npos);
+        CHECK(resp.find("Content-Length: 0") != std::string::npos);
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.size() == header_end + 4); // no body after the headers
+
+        // The client can still write its whole declared body without the
+        // write failing (broken pipe / connection reset), because the
+        // server drains instead of closing on unread bytes.
+        const std::string payload(100, 'x');
+        REQUIRE_NOTHROW(client.send(payload));
     }
     {
         TestClient client(port);
@@ -757,7 +772,12 @@ TEST_CASE("max_body_size does not apply to an unmatched HEAD/OPTIONS request", "
           "Host: localhost\r\n"
           "Content-Length: 100\r\n"
           "\r\n");
-        CHECK(status_of(client.receive()) == 404);
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 413);
+        CHECK(resp.find("Connection: close") != std::string::npos);
+
+        const std::string payload(100, 'x');
+        REQUIRE_NOTHROW(client.send(payload));
     }
 
     app.stop();
@@ -765,7 +785,7 @@ TEST_CASE("max_body_size does not apply to an unmatched HEAD/OPTIONS request", "
 
 TEST_CASE("max_body_size applies to a matched-route HEAD/OPTIONS request", "[http][max_body_size]")
 {
-    // Unlike the unmatched case above, a HEAD/OPTIONS request that matches a
+    // Like the unmatched case above, a HEAD/OPTIONS request that matches a
     // route reaches the max_body_size check in handle_header(). A HEAD 413
     // must still carry no body (skip_body set explicitly in the 413 branch,
     // not left to accident), while OPTIONS gets a normal 413 body.

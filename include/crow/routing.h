@@ -1661,8 +1661,15 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     if (!found->rule_index) // If a route is still not found, return a 404 without executing the rest of the HEAD specific code.
                     {
                         CROW_LOG_DEBUG << "Cannot match rules " << req.url;
-                        res = response(404); //TODO(EDev): Should this redirect to catchall?
-                        res.end();
+                        // Deferred rather than res.end()'d here (mirroring the
+                        // unmatched-POST/other-method branch below): this lets
+                        // handle_header() still run so the max_body_size cap and
+                        // linger-drain apply to an unmatched HEAD, instead of the
+                        // request being answered - and the connection potentially
+                        // RST'd on unread body bytes - before headers finish.
+                        res.code = 404; //TODO(EDev): Should this redirect to catchall?
+                        res.skip_body = true;
+                        found->catch_all = true;
                         return found;
                     }
                 }
@@ -1730,8 +1737,15 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     else
                     {
                         CROW_LOG_DEBUG << "Cannot match rules " << req.url;
-                        res = response(404); //TODO(EDev): Should this redirect to catchall?
-                        res.end();
+                        // Deferred rather than res.end()'d here (mirroring the
+                        // unmatched-POST/other-method branch below): this lets
+                        // handle_header() still run so the max_body_size cap and
+                        // linger-drain apply to an unmatched OPTIONS, instead of
+                        // the request being answered - and the connection
+                        // potentially RST'd on unread body bytes - before
+                        // headers finish.
+                        res.code = 404; //TODO(EDev): Should this redirect to catchall?
+                        found->catch_all = true;
                         return found;
                     }
                 }
