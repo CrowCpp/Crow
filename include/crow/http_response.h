@@ -199,6 +199,8 @@ namespace crow
             headers.clear();
             completed_ = false;
             file_info = static_file_info{};
+            skip_body = false;
+            manual_length_header = false;
         }
 
         /// Return a "Temporary Redirect" response.

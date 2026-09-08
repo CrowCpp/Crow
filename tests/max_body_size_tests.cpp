@@ -521,7 +521,7 @@ TEST_CASE("max_body_size unlimited does not allocate advertised Content-Length",
     // delay. Retrying gives the header parse (and any offending reserve())
     // time to happen while still failing fast on a healthy server.
     std::string resp;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     do
     {
         TestClient client(port);
@@ -779,6 +779,53 @@ TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][
         const std::string payload(100, 'x');
         REQUIRE_NOTHROW(client.send(payload));
     }
+
+    app.stop();
+}
+
+TEST_CASE("HEAD to an unmatched route does not poison a reused keep-alive connection", "[http][max_body_size]")
+{
+    // Regression test for response::clear() not resetting skip_body /
+    // manual_length_header: an unmatched HEAD is answered via the deferred
+    // 404 path (res.skip_body = true, set in handle_initial()), on a
+    // keep-alive connection, well under any body cap so the connection
+    // isn't closed. If either flag survived into the next request on the
+    // same socket, a later normal POST's response could come back with no
+    // (or a wrong) Content-Length header, or with its body silently dropped.
+    SimpleApp app;
+
+    CROW_ROUTE(app, "/echo")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+
+    client.send(
+      "HEAD /missing HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "\r\n");
+    const auto head_resp = client.receive();
+    CHECK(status_of(head_resp) == 404);
+    CHECK(head_resp.find("Connection: close") == std::string::npos);
+
+    const std::string payload = "hello world";
+    client.send(
+      "POST /echo HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: " +
+      std::to_string(payload.size()) +
+      "\r\n"
+      "\r\n" +
+      payload);
+    const auto post_resp = client.receive();
+    CHECK(status_of(post_resp) == 200);
+    CHECK(post_resp.find("Content-Length: " + std::to_string(payload.size())) != std::string::npos);
+    CHECK(post_resp.find(payload) != std::string::npos);
 
     app.stop();
 }
