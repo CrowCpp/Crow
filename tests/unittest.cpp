@@ -1556,7 +1556,11 @@ TEST_CASE("middleware_session")
         auto istart = std::sregex_token_iterator(res.begin(), res.end(), cookiev_regex, 1);
         auto iend = std::sregex_token_iterator();
 
-        CHECK(istart != iend);
+        // REQUIRE (not CHECK): istart is dereferenced right below, and
+        // dereferencing the end iterator of a std::sregex_token_iterator is
+        // undefined behavior (crashes). CHECK would log a failure and keep
+        // going into that dereference.
+        REQUIRE(istart != iend);
         cookie.append(istart->str());
         cookie.push_back(';');
 
