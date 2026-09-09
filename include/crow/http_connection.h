@@ -127,7 +127,13 @@ namespace crow
 #endif
 
             routing_handle_result_ = handler_->handle_initial(req_, res);
-            // if no route is found for the request method, return the response without parsing or processing anything further.
+            // handle_initial() now marks every unmatched result (404/405,
+            // slash-redirect, unmatched HEAD/OPTIONS) with catch_all = true so
+            // handle_header() still runs and the max_body_size cap applies to it.
+            // The only case that still reaches this early-reject branch is
+            // req_.method being outside HTTPMethod's valid range - routing.h's
+            // "This most likely will never run" defensive fallback - kept here
+            // rather than removed.
             if (!routing_handle_result_->rule_index && !routing_handle_result_->catch_all && (req_.method != HTTPMethod::Options || routing_handle_result_->method == HTTPMethod::InternalMethodCount))
             {
                 parser_.done();
@@ -173,10 +179,14 @@ namespace crow
             return 0;
         }
 
-        void reject_payload_too_large()
+        /// Mark the current request as rejected for exceeding max_body_size.
+        /// This only sets the flag: handle()/complete_request() (and the
+        /// response write) run later, from do_read() after
+        /// http_parser_execute() has returned, so the write never blocks
+        /// inside a parser callback.
+        void mark_payload_too_large()
         {
             payload_too_large_ = true;
-            handle();
         }
 
         bool parser_should_abort() const
@@ -411,9 +421,9 @@ namespace crow
             res.end();
             res.clear();
             buffers_.clear();
-            // See the matching comment in do_write_sync(): a 413 is written while
-            // the llhttp callback that triggered the reject is still on the stack,
-            // so clearing the parser here would reenter it mid-message.
+            // See the matching comment in do_write_sync(): a 413'd connection is
+            // never reused for another request, so there's no parser state left
+            // to reset.
             if (!payload_too_large_)
             {
                 parser_.clear();
@@ -475,7 +485,8 @@ namespace crow
                 res.end();
                 res.clear();
                 buffers_.clear();
-                // See do_write_sync(): don't reenter the parser mid-message.
+                // See do_write_sync(): a 413'd connection is never reused, so
+                // there's no parser state left to reset.
                 if (!payload_too_large_)
                 {
                     parser_.clear();
@@ -506,7 +517,13 @@ namespace crow
                       CROW_LOG_DEBUG << self << " from read(1) with description: \"" << http_errno_description(static_cast<http_errno>(self->parser_.http_errno)) << '\"';
                       if (self->payload_too_large_)
                       {
-                          // The rejection response is already written; shut down the
+                          // Only now that http_parser_execute() has returned do we
+                          // write the rejection response - never from inside the
+                          // on_body/on_headers_complete callback that detected the
+                          // overflow, so the write can't block an io thread while
+                          // the parser is mid-callback.
+                          self->handle();
+                          // The rejection response is now written; shut down the
                           // write side and drain whatever the client still sends
                           // instead of closing on unread bytes, which can RST a peer
                           // that is still mid-upload before it reads the response.
@@ -588,13 +605,9 @@ namespace crow
             {
                 this->parser_.clear();
             }
-            // else: this response is the 413 itself, written while the llhttp
-            // callback that triggered the reject is still on the stack
-            // (http_parser_execute has not returned yet), so clearing here would
-            // reenter the parser mid-message. The connection is always closed
-            // afterwards (never reused for another request), so there is no
-            // keep-alive state left to reset; skip the clear instead of doing it
-            // unsafely.
+            // else: this response is the 413 itself. The connection is always
+            // closed afterwards (never reused for another request), so there is
+            // no keep-alive state left to reset; skip the clear.
 
             return ec;
         }

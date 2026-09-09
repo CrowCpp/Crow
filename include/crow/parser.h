@@ -92,7 +92,11 @@ namespace crow
                 (length > self->max_body_size_ ||
                  self->body_bytes_ > self->max_body_size_ - length))
             {
-                self->handler_->reject_payload_too_large();
+                // Only mark the request; handle()/complete_request() (and the
+                // response write) run later, once http_parser_execute() has
+                // returned (see Connection::do_read()), so a write never blocks
+                // inside this callback.
+                self->handler_->mark_payload_too_large();
                 return 1;
             }
             self->req.body.insert(self->req.body.end(), at, at + length);
@@ -104,7 +108,13 @@ namespace crow
             HTTPParser* self = static_cast<HTTPParser*>(self_);
 
             self->message_complete = true;
-            self->process_message();
+            // A request rejected for exceeding max_body_size is completed later
+            // from do_read(), after http_parser_execute() has returned, so the
+            // response write never blocks inside this callback.
+            if (!self->handler_->parser_should_abort())
+            {
+                self->process_message();
+            }
             // Stop so leftover skipped-body bytes are not parsed as the next request.
             return self->handler_->parser_should_abort() ? 1 : 0;
         }

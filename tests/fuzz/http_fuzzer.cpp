@@ -6,7 +6,7 @@ struct DummyHandler {
     void handle_url() {}
     int handle_header() { return 0; }
     void handle() {}
-    void reject_payload_too_large() {}
+    void mark_payload_too_large() {}
     bool parser_should_abort() const { return false; }
     size_t stream_threshold() { return 1024*1024; }
 };

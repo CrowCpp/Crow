@@ -88,8 +88,11 @@ namespace crow
 
         void close()
         {
-            error_code ec;
-            socket_.close(ec);
+            if (is_open())
+            {
+                error_code ec;
+                socket_.close(ec);
+            }
         }
 
         void shutdown_readwrite()
@@ -165,8 +168,11 @@ namespace crow
 
         void close()
         {
-            error_code ec;
-            socket_.close(ec);
+            if (is_open())
+            {
+                error_code ec;
+                socket_.close(ec);
+            }
         }
 
         void shutdown_readwrite()
