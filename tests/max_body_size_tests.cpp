@@ -749,6 +749,49 @@ TEST_CASE("max_body_size 413 lingers instead of closing even with a small stream
     app.stop();
 }
 
+TEST_CASE("max_body_size linger-drain releases a client that stalls mid-body", "[http][max_body_size]")
+{
+    // Regression test for the deadline-bounded side of linger_close(), not
+    // the peer-closes side already covered by the "does not leak the
+    // connection" test below: a client that receives the 413 and then goes
+    // silent (no more data, doesn't close) must still be released once
+    // start_deadline()'s timer fires, not left open indefinitely. Uses
+    // app.timeout(1) so the test doesn't have to wait out the 5s default.
+    SimpleApp app;
+    app.max_body_size(8);
+    app.timeout(1);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const int baseline = crow::connectionCount;
+    TestClient client(port);
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 100\r\n"
+      "\r\n"
+      "0123456789"); // partial body, well under the declared 100 bytes
+    CHECK(status_of(client.receive()) == 413);
+
+    // Deliberately silent from here: no more data, socket left open. Only
+    // the deadline timer (not a peer close/EOF) should end the drain.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (crow::connectionCount > baseline && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(crow::connectionCount == baseline);
+
+    app.stop();
+}
+
 TEST_CASE("max_body_size small over-limit response does not leak the connection", "[http][max_body_size]")
 {
     // Regression test: a 413 for a body small enough to use the sync write
@@ -862,6 +905,41 @@ TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][
 
         REQUIRE_NOTHROW(client.send(drain_payload));
     }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size app-level cap re-applies on a 2nd keep-alive request", "[http][max_body_size]")
+{
+    // Regression test: the cap is applied via parser_.set_max_body_size()
+    // in handle_header(), called fresh per request - reusing one socket for
+    // two full requests pins that the 2nd request doesn't inherit an
+    // unlimited (or otherwise stale) cap left over from parser_.clear()/
+    // reset() after the 1st.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+
+    client.send(
+      "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello");
+    const auto first = client.receive();
+    CHECK(status_of(first) == 200);
+    CHECK(first.find("hello") != std::string::npos);
+
+    const std::string payload(9, 'A');
+    client.send(
+      "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n" + payload);
+    CHECK(status_of(client.receive()) == 413);
 
     app.stop();
 }
@@ -988,4 +1066,31 @@ TEST_CASE("max_body_size applies to a matched-route HEAD/OPTIONS request", "[htt
     }
 
     app.stop();
+}
+
+TEST_CASE("SocketAdaptor guards double-close and post-close shutdown", "[http][max_body_size]")
+{
+    // linger_close()/do_linger_read() and start_deadline()'s expiry
+    // callback can both end up calling close()/shutdown_*() on the same
+    // adaptor once a connection is already torn down. Each of these guards
+    // itself with is_open(), but nothing previously exercised the guard
+    // directly - only indirectly, through timing-dependent integration
+    // tests that may or may not race two teardown paths against each
+    // other. Pin the guard itself.
+    asio::io_context io;
+    crow::SocketAdaptor adaptor(io, nullptr);
+    adaptor.raw_socket().open(asio::ip::tcp::v4());
+    REQUIRE(adaptor.is_open());
+
+    adaptor.close();
+    CHECK_FALSE(adaptor.is_open());
+
+    // A 2nd close(), and any shutdown_*() call after close(), must be a
+    // no-op guarded by is_open() rather than operating on an
+    // already-closed descriptor a second time.
+    CHECK_NOTHROW(adaptor.close());
+    CHECK_NOTHROW(adaptor.shutdown_write());
+    CHECK_NOTHROW(adaptor.shutdown_read());
+    CHECK_NOTHROW(adaptor.shutdown_readwrite());
+    CHECK_FALSE(adaptor.is_open());
 }

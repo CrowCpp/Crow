@@ -192,3 +192,16 @@ TEST_CASE("ordered_object supports container operations", "[ordered_object]")
     CHECK(value.size() == 0);
     CHECK(value.begin() == value.end());
 }
+
+TEST_CASE("routing_handle_result default construction")
+{
+    // rule_index{0} and method{InternalMethodCount} are the sentinels
+    // effective_max_body_size() (app.h) relies on to recognize "no route
+    // matched yet" - pin them directly rather than only indirectly through
+    // routing behavior.
+    crow::routing_handle_result r;
+    CHECK_FALSE(r.catch_all);
+    CHECK(r.rule_index == 0);
+    CHECK(r.blueprint_indices.empty());
+    CHECK(r.method == crow::HTTPMethod::InternalMethodCount);
+}
