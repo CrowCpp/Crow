@@ -39,7 +39,11 @@ set(TEST_SRCS
 
 add_executable(unittest ${TEST_SRCS})
 target_link_libraries(unittest Crow::Crow Catch2::Catch2WithMain)
-target_compile_definitions(unittest PRIVATE CROW_TEST_REPO_DIR="${CMAKE_SOURCE_DIR}")
+# CMAKE_CURRENT_SOURCE_DIR (this tests/ directory), not CMAKE_SOURCE_DIR:
+# when tests/ is configured as its own standalone CMake project (it declares
+# its own project() above), CMAKE_SOURCE_DIR is tests/ itself, not the repo
+# root the send_file test's "tests/img/..." relative paths need.
+target_compile_definitions(unittest PRIVATE CROW_TEST_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 add_warnings_optimizations(unittest)
 add_sanitizer_flags(unittest)
 
@@ -50,6 +54,14 @@ endif()
 if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
   set_target_properties(unittest PROPERTIES COMPILE_FLAGS "--coverage -fprofile-arcs -ftest-coverage")
   target_link_libraries(unittest gcov)
+
+  # send_file's ScopedCwd (unittest.cpp) uses std::filesystem. GCC ships it
+  # in libstdc++ directly from 9 onward; GCC 8 has it but requires linking
+  # -lstdc++fs explicitly (GCC < 8 lacks it entirely, which CMAKE_CXX_STANDARD
+  # 17 above already fails to configure).
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_link_libraries(unittest stdc++fs)
+  endif()
 endif()
 
 add_subdirectory(template)
