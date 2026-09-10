@@ -6,9 +6,15 @@ struct DummyHandler {
     void handle_url() {}
     int handle_header() { return 0; }
     void handle() {}
-    void mark_payload_too_large() {}
-    bool parser_should_abort() const { return false; }
+    // Previously a no-op paired with parser_should_abort() hardcoded to
+    // false, so the 413/abort logic added for max_body_size had zero fuzz
+    // coverage regardless of input: actually track the flag, matching what
+    // Connection::mark_payload_too_large()/parser_should_abort() do.
+    void mark_payload_too_large() { payload_too_large = true; }
+    bool parser_should_abort() const { return payload_too_large; }
     size_t stream_threshold() { return 1024*1024; }
+
+    bool payload_too_large = false;
 };
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -33,7 +39,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     DummyHandler dummy;
     crow::HTTPParser<DummyHandler> parser(&dummy);
-    
+    // Set a small, deliberately fuzzable cap: max_body_size_ defaults to
+    // unlimited, so the on_body length check (and the abort path it drives)
+    // would never fire for any input otherwise.
+    parser.set_max_body_size(64);
+
     if (parser.feed(reinterpret_cast<const char*>(data), size)) {
         parser.done();
         crow::response res;
