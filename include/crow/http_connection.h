@@ -566,12 +566,15 @@ namespace crow
 
         // Discards whatever bytes come in (the count doesn't matter - this is
         // draining, not parsing) and keeps re-reading until the peer closes,
-        // errors, or the deadline timer set by linger_close() fires.
+        // errors, or the deadline timer set by linger_close() fires. Reads
+        // into its own small buffer rather than the parser's buffer_: parsing
+        // has already aborted by the time this runs, so reusing buffer_ would
+        // be safe too, but a dedicated buffer avoids relying on that.
         void do_linger_read()
         {
             auto self = this->shared_from_this();
             adaptor_.socket().async_read_some(
-              asio::buffer(buffer_),
+              asio::buffer(linger_buffer_),
               [self](const error_code& ec, std::size_t /*bytes_transferred*/) {
                   if (!ec && self->adaptor_.is_open())
                   {
@@ -639,6 +642,10 @@ namespace crow
         Handler* handler_;
 
         std::array<char, 4096> buffer_;
+        // Separate from buffer_ so do_linger_read() never shares storage with
+        // the parser's in-flight read, even though the two are never active
+        // at the same time.
+        std::array<char, 256> linger_buffer_;
 
         HTTPParser<Connection> parser_;
         std::unique_ptr<routing_handle_result> routing_handle_result_;
