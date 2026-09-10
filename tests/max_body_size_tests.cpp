@@ -82,7 +82,10 @@ namespace
         {
             std::string response;
             std::array<char, 65536> buffer{};
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            // Must exceed the server's 5 s linger-drain bound (timeout_{5},
+            // app.h) with real margin: a client deadline equal to the
+            // server's own bound is a boundary tie that flakes under load.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
             while (!response_complete(response))
             {
                 REQUIRE(std::chrono::steady_clock::now() < deadline);
@@ -171,6 +174,21 @@ TEST_CASE("max_body_size advertised length", "[http][max_body_size]")
         CHECK(resp.find("100 Continue") == std::string::npos);
         CHECK(status_of(resp) == 413);
         CHECK_FALSE(handler_ran);
+    }
+
+    SECTION("Expect 100-continue is sent for a within-cap body")
+    {
+        // Only the over-cap suppression case was pinned; without this, a
+        // regression that stops sending 100 Continue for a perfectly valid,
+        // under-limit body (which would make an RFC 7231 section 8.2
+        // compliant client withhold the body and hang) would ship
+        // undetected.
+        handler_ran = false;
+        const auto resp = post("/upload", "hello", "Expect: 100-continue\r\n");
+        CHECK(resp.find("100 Continue") != std::string::npos);
+        CHECK(status_of(resp) == 200);
+        CHECK(resp.find("hello") != std::string::npos);
+        CHECK(handler_ran);
     }
 
     SECTION("unmatched URL still applies the app limit")
@@ -360,6 +378,43 @@ TEST_CASE("max_body_size per-route override", "[http][max_body_size]")
     app.stop();
 }
 
+TEST_CASE("max_body_size per-route override exact-cap boundary", "[http][max_body_size]")
+{
+    // Regression test: an off-by-one in the per-route comparison (`>=` vs
+    // `>` against the override) would ship undetected without a test
+    // exactly at the boundary - the existing per-route test above only uses
+    // a payload well under the override.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/large")
+      .methods("POST"_method)
+      .max_body_size(32)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    {
+        const std::string payload(32, 'A');
+        TestClient client(port);
+        client.send(
+          "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 200);
+    }
+    {
+        const std::string payload(33, 'A');
+        TestClient client(port);
+        client.send(
+          "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+
+    app.stop();
+}
+
 TEST_CASE("max_body_size per-route override on the first registered route", "[http][max_body_size]")
 {
     // Regression test: rule_index 0 and 1 are reserved for "not found" and
@@ -424,7 +479,12 @@ TEST_CASE("max_body_size zero limit", "[http][max_body_size]")
           "\r\n");
         const auto resp = client.receive();
         CHECK(status_of(resp) == 200);
-        CHECK(resp.find("0") != std::string::npos);
+        // Not resp.find("0"): "0" already occurs in the "HTTP/1.1 200 OK"
+        // status line, so that check stays green even if the echoed body is
+        // dropped entirely. Pin the actual body instead.
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.substr(header_end + 4) == "0");
     }
 
     SECTION("any non-empty body is 413")
@@ -719,7 +779,10 @@ TEST_CASE("max_body_size small over-limit response does not leak the connection"
         CHECK(status_of(client.receive()) == 413);
     } // client socket closes here
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    // Must exceed the server's 5 s linger-drain bound with margin, or a
+    // slow/loaded CI run can time out this poll before the server's own
+    // (correct) drain-then-close completes.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
     while (crow::connectionCount > baseline && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -744,12 +807,22 @@ TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][
     app.wait_for_server_start();
     const auto port = app.port();
 
+    // 1 MiB, not 100 B: a 100-byte payload fits entirely in the kernel's TCP
+    // send buffer, so REQUIRE_NOTHROW(client.send(...)) can't tell "the
+    // server drained it" apart from "the server closed without draining and
+    // the write merely completed into the buffer anyway." A payload this
+    // large forces the blocking send to actually wait on the server to keep
+    // reading.
+    const std::string drain_payload(1024 * 1024, 'x');
+
     {
         TestClient client(port);
         client.send(
           "HEAD /missing HTTP/1.1\r\n"
           "Host: localhost\r\n"
-          "Content-Length: 100\r\n"
+          "Content-Length: " +
+          std::to_string(drain_payload.size()) +
+          "\r\n"
           "\r\n");
         const auto resp = client.receive();
         CHECK(status_of(resp) == 413);
@@ -762,22 +835,32 @@ TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][
         // The client can still write its whole declared body without the
         // write failing (broken pipe / connection reset), because the
         // server drains instead of closing on unread bytes.
-        const std::string payload(100, 'x');
-        REQUIRE_NOTHROW(client.send(payload));
+        REQUIRE_NOTHROW(client.send(drain_payload));
     }
     {
         TestClient client(port);
         client.send(
           "OPTIONS /missing HTTP/1.1\r\n"
           "Host: localhost\r\n"
-          "Content-Length: 100\r\n"
+          "Content-Length: " +
+          std::to_string(drain_payload.size()) +
+          "\r\n"
           "\r\n");
         const auto resp = client.receive();
         CHECK(status_of(resp) == 413);
         CHECK(resp.find("Connection: close") != std::string::npos);
+        // Unlike HEAD, OPTIONS gets a normal 413 body - pin it, not just the
+        // status/close header. write_header_into_buffer() (http_response.h)
+        // fills an empty body from the canned status-line text itself
+        // (statusCodes[413].substr(9)), so the body is "413 Payload Too
+        // Large\r\n", not a bare "Payload Too Large" - verified against the
+        // actual response rather than assumed.
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.find("Content-Length: 23") != std::string::npos);
+        CHECK(resp.substr(header_end + 4) == "413 Payload Too Large\r\n");
 
-        const std::string payload(100, 'x');
-        REQUIRE_NOTHROW(client.send(payload));
+        REQUIRE_NOTHROW(client.send(drain_payload));
     }
 
     app.stop();
@@ -812,6 +895,15 @@ TEST_CASE("HEAD to an unmatched route does not poison a reused keep-alive connec
     const auto head_resp = client.receive();
     CHECK(status_of(head_resp) == 404);
     CHECK(head_resp.find("Connection: close") == std::string::npos);
+    // Pin the HEAD 404's own body-setup, not just its status/keep-alive:
+    // skip_body must actually suppress the body, and Content-Length must
+    // still be reported as if the (suppressed) body were present.
+    CHECK(head_resp.find("Content-Length: 0") != std::string::npos);
+    {
+        const auto header_end = head_resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(head_resp.size() == header_end + 4); // no body after the headers
+    }
 
     const std::string payload = "hello world";
     client.send(
@@ -873,6 +965,26 @@ TEST_CASE("max_body_size applies to a matched-route HEAD/OPTIONS request", "[htt
         const auto resp = client.receive();
         CHECK(status_of(resp) == 413);
         CHECK(resp.find("Connection: close") != std::string::npos);
+        // Unlike HEAD, OPTIONS gets a normal 413 body - pin it too.
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.find("Content-Length: 23") != std::string::npos);
+        CHECK(resp.substr(header_end + 4) == "413 Payload Too Large\r\n");
+    }
+    {
+        // Under-limit OPTIONS to a matched route must still get the normal
+        // auto-generated response (204 + Allow, absent
+        // CROW_RETURNS_OK_ON_HTTP_OPTIONS_REQUEST) - the cap must not
+        // interfere with a request that doesn't exceed it.
+        TestClient client(port);
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 0\r\n"
+          "\r\n");
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 204);
+        CHECK(resp.find("Allow: OPTIONS, HEAD, GET") != std::string::npos);
     }
 
     app.stop();
