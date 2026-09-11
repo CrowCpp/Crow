@@ -44,8 +44,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     // would never fire for any input otherwise.
     parser.set_max_body_size(64);
 
-    if (parser.feed(reinterpret_cast<const char*>(data), size)) {
-        parser.done();
+    // Connection::do_read() calls parser_.done() unconditionally, even when
+    // feed() failed or aborted (e.g. the over-limit-body abort path, where
+    // feed() returns false because on_body's callback stops the parser).
+    // Gating done() on feed()'s return value would skip fuzzing that
+    // unconditional-completion call entirely for every aborted input.
+    bool complete = parser.feed(reinterpret_cast<const char*>(data), size);
+    parser.done();
+    if (complete) {
         crow::response res;
         app.handle_full(parser.req, res);
     }
