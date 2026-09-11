@@ -342,6 +342,43 @@ TEST_CASE("max_body_size chunked accumulate under limit succeeds", "[http][max_b
     app.stop();
 }
 
+TEST_CASE("max_body_size chunked body honors Expect: 100-continue", "[http][max_body_size]")
+{
+    // handle_header() decides whether to send "100 Continue" from
+    // Content-Length before any body bytes are read, but a chunked request
+    // has no Content-Length at all - only the "advertised length" test
+    // above pins 100-continue, and only for a Content-Length body. Pin the
+    // chunked case explicitly: the cap is enforced per-chunk via
+    // body_bytes_ instead, and 100-continue must still be sent for it.
+    SimpleApp app;
+    app.max_body_size(10);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "Expect: 100-continue\r\n"
+      "\r\n"
+      "5\r\nhello\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(resp.find("100 Continue") != std::string::npos);
+    CHECK(status_of(resp) == 200);
+    CHECK(resp.find("hello") != std::string::npos);
+
+    app.stop();
+}
+
 TEST_CASE("max_body_size per-route override", "[http][max_body_size]")
 {
     SimpleApp app;
@@ -824,8 +861,10 @@ TEST_CASE("max_body_size small over-limit response does not leak the connection"
 
     // Must exceed the server's 5 s linger-drain bound with margin, or a
     // slow/loaded CI run can time out this poll before the server's own
-    // (correct) drain-then-close completes.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    // (correct) drain-then-close completes. 1 s of margin proved too thin
+    // for a loaded CI box; match TestClient::receive()'s own 8 s deadline
+    // (5 s bound + 3 s margin) above, rather than a smaller ad hoc value.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (crow::connectionCount > baseline && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -850,13 +889,15 @@ TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][
     app.wait_for_server_start();
     const auto port = app.port();
 
-    // 1 MiB, not 100 B: a 100-byte payload fits entirely in the kernel's TCP
-    // send buffer, so REQUIRE_NOTHROW(client.send(...)) can't tell "the
-    // server drained it" apart from "the server closed without draining and
-    // the write merely completed into the buffer anyway." A payload this
-    // large forces the blocking send to actually wait on the server to keep
-    // reading.
-    const std::string drain_payload(1024 * 1024, 'x');
+    // 32 MiB, not 1 MiB or 100 B: a payload that fits entirely in the
+    // kernel's TCP send buffer means REQUIRE_NOTHROW(client.send(...))
+    // can't tell "the server drained it" apart from "the server closed
+    // without draining and the write merely completed into the buffer
+    // anyway." The default tcp_wmem max varies by host (observed as low as
+    // ~4 MiB, reported elsewhere as up to 6-16 MiB); 32 MiB stays safely
+    // above any of those so the blocking send genuinely has to wait on the
+    // server to keep reading.
+    const std::string drain_payload(32 * 1024 * 1024, 'x');
 
     {
         TestClient client(port);
