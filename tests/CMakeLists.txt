@@ -54,12 +54,23 @@ endif()
 if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
   set_target_properties(unittest PROPERTIES COMPILE_FLAGS "--coverage -fprofile-arcs -ftest-coverage")
   target_link_libraries(unittest gcov)
+endif()
 
-  # send_file's ScopedCwd (unittest.cpp) uses std::filesystem. GCC ships it
-  # in libstdc++ directly from 9 onward; GCC 8 has it but requires linking
-  # -lstdc++fs explicitly (GCC < 8 lacks it entirely, which CMAKE_CXX_STANDARD
-  # 17 above already fails to configure).
-  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+if(NOT MSVC)
+  # send_file's ScopedCwd (unittest.cpp) uses std::filesystem. Whether an
+  # extra -lstdc++fs link is needed depends on the libstdc++ version actually
+  # in use, not on the compiler identity: this also applies to Clang builds
+  # that link against libstdc++ (CI covers exactly that combination). Probe
+  # by attempting to link a std::filesystem program rather than gating on
+  # CMAKE_CXX_COMPILER_ID/VERSION, which only reflects GCC's own version.
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_FLAGS "-std=c++17")
+  check_cxx_source_compiles("
+    #include <filesystem>
+    int main() { return std::filesystem::path(\".\").empty() ? 0 : 1; }
+  " CROW_FILESYSTEM_LINKS_WITHOUT_STDCXXFS)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(NOT CROW_FILESYSTEM_LINKS_WITHOUT_STDCXXFS)
     target_link_libraries(unittest stdc++fs)
   endif()
 endif()
