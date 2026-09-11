@@ -974,8 +974,12 @@ TEST_CASE("HEAD to an unmatched route does not poison a reused keep-alive connec
     CHECK(status_of(head_resp) == 404);
     CHECK(head_resp.find("Connection: close") == std::string::npos);
     // Pin the HEAD 404's own body-setup, not just its status/keep-alive:
-    // skip_body must actually suppress the body, and Content-Length must
-    // still be reported as if the (suppressed) body were present.
+    // write_header_into_buffer()'s auto-body fill is itself gated on
+    // !skip_body (http_response.h), so a HEAD response never generates the
+    // canned status-line body in the first place and reports
+    // Content-Length: 0, rather than the length a GET would have sent
+    // (that stricter RFC 7231 3.1 behavior is a pre-existing framework
+    // trait, not something this PR changes - pinned here as-is).
     CHECK(head_resp.find("Content-Length: 0") != std::string::npos);
     {
         const auto header_end = head_resp.find("\r\n\r\n");
