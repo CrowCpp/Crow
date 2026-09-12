@@ -598,19 +598,34 @@ namespace crow
                 CROW_LOG_DEBUG << this << " from write (sync)(2)";
             }
 
-            this->res.clear();
             this->res_body_copy_.clear();
             if (this->continue_requested)
             {
+                // This write is the interim "100 Continue" line, not the final
+                // response: handle_initial()/handle_header() may already have
+                // recorded a deferred 404/405 in res (catch_all = true, no
+                // res.end() yet) for an unmatched route, which must survive
+                // until the real final write. Clearing res here would silently
+                // downgrade that deferred rejection back to the default 200 -
+                // guarding on res.code instead (e.g. "only clear if code==200")
+                // is not equivalent: a legitimate non-100-continue final
+                // response can carry any non-200 code, and skipping its clear
+                // would leak that response's headers/body/code into the next
+                // request on the same keep-alive connection.
                 this->continue_requested = false;
             }
-            else if (!this->payload_too_large_)
+            else
             {
-                this->parser_.clear();
+                this->res.clear();
+                if (!this->payload_too_large_)
+                {
+                    this->parser_.clear();
+                }
+                // else: this response is the 413 itself. The connection is
+                // always closed afterwards (never reused for another
+                // request), so there is no keep-alive state left to reset;
+                // skip the clear.
             }
-            // else: this response is the 413 itself. The connection is always
-            // closed afterwards (never reused for another request), so there is
-            // no keep-alive state left to reset; skip the clear.
 
             return ec;
         }

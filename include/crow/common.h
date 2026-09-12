@@ -4,6 +4,7 @@
 #include <string>
 #include <stdexcept>
 #include <iostream>
+#include <optional>
 #include "crow/utility.h"
 
 namespace crow
@@ -293,6 +294,13 @@ namespace crow
         std::vector<size_t> blueprint_indices;
         routing_params r_params;
         HTTPMethod method{HTTPMethod::InternalMethodCount};
+        // Only set for a matched-route OPTIONS auto-response (see
+        // Router::handle_initial()): rule_index/method are left at their
+        // defaults there so the unrelated rule_index/catch_all/method-keyed
+        // shortcuts in Connection::handle_url()/handle_header()/handle_full()
+        // keep working, so the per-route .max_body_size() override for such
+        // a response is threaded through this field instead.
+        std::optional<uint64_t> max_body_size_override;
 
         routing_handle_result() {}
 

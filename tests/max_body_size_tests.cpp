@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -1109,6 +1110,168 @@ TEST_CASE("max_body_size applies to a matched-route HEAD/OPTIONS request", "[htt
         CHECK(status_of(resp) == 204);
         CHECK(resp.find("Allow: OPTIONS, HEAD, GET") != std::string::npos);
     }
+
+    app.stop();
+}
+
+TEST_CASE("Expect: 100-continue does not downgrade a deferred 404/405 to 200", "[http][max_body_size]")
+{
+    // Regression test: handle_header()'s "100 Continue" write went through
+    // do_write_sync(), which used to unconditionally clear res - wiping out
+    // the 404/405 that handle_initial() had already recorded on res (with
+    // catch_all = true, no res.end() yet) for an unmatched route/method,
+    // deferred so the max_body_size cap and linger-drain can still apply to
+    // it (see "unmatched URL still applies the app limit" above). Without a
+    // guard on that clear, both requests below get 200 OK instead.
+    SimpleApp app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    SECTION("unmatched URL")
+    {
+        TestClient client(port);
+        client.send(
+          "POST /missing HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Expect: 100-continue\r\n"
+          "Content-Length: 5\r\n"
+          "\r\n"
+          "hello");
+        const auto resp = client.receive();
+        CHECK(resp.find("100 Continue") != std::string::npos);
+        CHECK(status_of(resp) == 404);
+    }
+
+    SECTION("wrong method on a matched route")
+    {
+        TestClient client(port);
+        client.send(
+          "PUT /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Expect: 100-continue\r\n"
+          "Content-Length: 5\r\n"
+          "\r\n"
+          "hello");
+        const auto resp = client.receive();
+        CHECK(resp.find("100 Continue") != std::string::npos);
+        CHECK(status_of(resp) == 405);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size per-route override applies to a matched-route OPTIONS request", "[http][max_body_size]")
+{
+    // Regression test: handle_initial()'s matched-OPTIONS branch left
+    // found->rule_index/method at their defaults, so effective_max_body_size()
+    // always fell back to the app-wide cap for OPTIONS - silently ignoring a
+    // tighter per-route .max_body_size() override that the same route
+    // enforces for its other methods.
+    SimpleApp app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)
+      .max_body_size(10)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    SECTION("over the route's override, under the app cap, is rejected")
+    {
+        TestClient client(port);
+        const std::string payload(500, 'x'); // > 10 (route override), < 1000 (app default)
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: " +
+          std::to_string(payload.size()) + "\r\n"
+                                            "\r\n" +
+          payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+
+    SECTION("within the route's override still gets the normal auto-response")
+    {
+        TestClient client(port);
+        const std::string payload(5, 'x');
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: " +
+          std::to_string(payload.size()) + "\r\n"
+                                            "\r\n" +
+          payload);
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 204);
+        CHECK(resp.find("Allow: OPTIONS, HEAD, POST") != std::string::npos);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size applies to a within-limit wrong-method request", "[http][max_body_size]")
+{
+    // Regression test: only the over-limit wrong-method path ("wrong method
+    // still applies the app limit" above) was pinned. A within-limit body on
+    // a wrong-method request should still be read into req.body before the
+    // deferred 405 is written via the catch-all path.
+    struct BodyCaptureMiddleware
+    {
+        std::mutex mutex;
+        std::string captured_body;
+
+        struct context
+        {};
+
+        void before_handle(request& req, response& /*res*/, context& /*ctx*/)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            captured_body = req.body;
+        }
+
+        void after_handle(request& /*req*/, response& /*res*/, context& /*ctx*/) {}
+    };
+
+    App<BodyCaptureMiddleware> app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("GET"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 5\r\n"
+      "\r\n"
+      "hello");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 405);
+
+    auto& probe = app.get_middleware<BodyCaptureMiddleware>();
+    std::string captured_body;
+    {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        captured_body = probe.captured_body;
+    }
+    CHECK(captured_body == "hello");
 
     app.stop();
 }
