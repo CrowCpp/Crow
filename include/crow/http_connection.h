@@ -575,8 +575,17 @@ namespace crow
             auto self = this->shared_from_this();
             adaptor_.socket().async_read_some(
               asio::buffer(linger_buffer_),
-              [self](const error_code& ec, std::size_t /*bytes_transferred*/) {
-                  if (!ec && self->adaptor_.is_open())
+              [self](const error_code& ec, std::size_t bytes_transferred) {
+                  // A peer that finishes uploading and shuts down its send
+                  // side (FIN) makes async_read_some() complete with
+                  // bytes_transferred == 0 and ec cleared, not with an error
+                  // - asio only reports EOF this way for the raw, single-shot
+                  // async_read_some (unlike the composed asio::async_read).
+                  // Without the bytes_transferred check, that 0-byte
+                  // completion would re-enter do_linger_read() and spin on
+                  // further 0-byte completions until the deadline timer
+                  // fires, busy-looping one io thread for up to 5 s.
+                  if (!ec && bytes_transferred > 0 && self->adaptor_.is_open())
                   {
                       self->do_linger_read();
                   }
@@ -659,8 +668,11 @@ namespace crow
         std::array<char, 4096> buffer_;
         // Separate from buffer_ so do_linger_read() never shares storage with
         // the parser's in-flight read, even though the two are never active
-        // at the same time.
-        std::array<char, 256> linger_buffer_;
+        // at the same time. Sized the same as buffer_ (rather than a smaller
+        // size) so draining a large in-flight body doesn't need so many
+        // async_read_some round trips that a slow peer can outlast the 5 s
+        // linger deadline before the drain finishes.
+        std::array<char, 4096> linger_buffer_;
 
         HTTPParser<Connection> parser_;
         std::unique_ptr<routing_handle_result> routing_handle_result_;
