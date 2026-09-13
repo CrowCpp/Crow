@@ -61,13 +61,20 @@ if(NOT MSVC)
   # extra -lstdc++fs link is needed depends on the libstdc++ version actually
   # in use, not on the compiler identity: this also applies to Clang builds
   # that link against libstdc++ (CI covers exactly that combination). Probe
-  # by attempting to link a std::filesystem program rather than gating on
-  # CMAKE_CXX_COMPILER_ID/VERSION, which only reflects GCC's own version.
-  include(CheckCXXSourceCompiles)
+  # by actually linking and running a std::filesystem program rather than
+  # gating on CMAKE_CXX_COMPILER_ID/VERSION (which only reflects GCC's own
+  # version) - and rather than only compiling it: check_cxx_source_compiles
+  # is compile-only, so on a GCC 8-era libstdc++ whose <filesystem> symbols
+  # live in a separate libstdc++fs, the header still compiles, the probe
+  # would report a false "links fine", -lstdc++fs gets skipped, and the real
+  # unittest link fails later with undefined std::filesystem references.
+  # check_cxx_source_runs compiles, links, and executes, so it fails exactly
+  # when omitting -lstdc++fs would make unittest's own link fail too.
+  include(CheckCXXSourceRuns)
   set(CMAKE_REQUIRED_FLAGS "-std=c++17")
-  check_cxx_source_compiles("
+  check_cxx_source_runs("
     #include <filesystem>
-    int main() { return std::filesystem::path(\".\").empty() ? 0 : 1; }
+    int main() { return std::filesystem::path(\".\").empty() ? 1 : 0; }
   " CROW_FILESYSTEM_LINKS_WITHOUT_STDCXXFS)
   unset(CMAKE_REQUIRED_FLAGS)
   if(NOT CROW_FILESYSTEM_LINKS_WITHOUT_STDCXXFS)
