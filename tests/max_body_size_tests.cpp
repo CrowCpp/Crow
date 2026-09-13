@@ -111,6 +111,17 @@ namespace
             return 0;
         return std::atoi(response.c_str() + status_line + 9);
     }
+
+    // A payload size guaranteed to exceed this host's TCP send-buffer
+    // ceiling, for tests that need a blocking client write to genuinely wait
+    // on the server draining the socket rather than completing into the
+    // kernel's send buffer regardless of drain behavior - a fixed size that
+    // isn't comfortably above the ceiling can't tell "the server drained it"
+    // apart from "the server closed without draining and the write merely
+    // fit in the buffer anyway". The default net.ipv4.tcp_wmem max varies by
+    // host (observed as low as ~4 MiB, reported elsewhere as up to 6-16
+    // MiB); 32 MiB stays safely above any of those.
+    constexpr std::size_t kDrainSafePayloadSize = 32 * 1024 * 1024;
 } // namespace
 
 TEST_CASE("max_body_size advertised length", "[http][max_body_size]")
@@ -376,6 +387,47 @@ TEST_CASE("max_body_size chunked body honors Expect: 100-continue", "[http][max_
     CHECK(resp.find("100 Continue") != std::string::npos);
     CHECK(status_of(resp) == 200);
     CHECK(resp.find("hello") != std::string::npos);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size chunked body over the cap still gets Expect: 100-continue before the 413", "[http][max_body_size]")
+{
+    // Regression coverage: a chunked request has no Content-Length, so
+    // handle_header() can't know yet whether the body will exceed the cap -
+    // the rejection is deferred to on_body() once the cumulative/per-chunk
+    // total overflows. That means the interim "100 Continue" is written
+    // unconditionally for chunked requests (see the test above), even ones
+    // that turn out to be over the cap. An RFC 7231-compliant client with
+    // Expect: 100-continue waits for that interim response before sending
+    // its body; if a regression ever suppressed 100-continue for chunked
+    // requests (e.g. by mistakenly wiring it to the same early check
+    // Content-Length bodies use), such a client would wait forever for the
+    // 100 Continue that never arrives, hang, and never receive its 413.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "Expect: 100-continue\r\n"
+      "\r\n"
+      "a\r\nhelloworld\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(resp.find("100 Continue") != std::string::npos);
+    CHECK(status_of(resp) == 413);
 
     app.stop();
 }
@@ -712,7 +764,7 @@ TEST_CASE("max_body_size over-limit upload can still be written and the 413 read
     // response it already sent. A small payload cannot reproduce this: it
     // needs to be big enough that the blocking write below has to wait on
     // the server to keep reading, rather than completing into socket buffers
-    // before the server has even reacted.
+    // before the server has even reacted - see kDrainSafePayloadSize.
     SimpleApp app;
     app.max_body_size(1024);
 
@@ -725,7 +777,7 @@ TEST_CASE("max_body_size over-limit upload can still be written and the 413 read
     app.wait_for_server_start();
     const auto port = app.port();
 
-    const std::string payload(5'000'000, 'x');
+    const std::string payload(kDrainSafePayloadSize, 'x');
     TestClient client(port);
     const std::string request =
       "POST /upload HTTP/1.1\r\n"
@@ -772,7 +824,9 @@ TEST_CASE("max_body_size 413 lingers instead of closing even with a small stream
     client.send(
       "POST /upload HTTP/1.1\r\n"
       "Host: localhost\r\n"
-      "Content-Length: 5000000\r\n"
+      "Content-Length: " +
+      std::to_string(kDrainSafePayloadSize) +
+      "\r\n"
       "\r\n");
     const auto resp = client.receive();
     CHECK(status_of(resp) == 413);
@@ -780,8 +834,10 @@ TEST_CASE("max_body_size 413 lingers instead of closing even with a small stream
 
     // The client can still write its whole declared body without the write
     // failing (broken pipe / connection reset), because the server drains
-    // instead of closing on unread bytes.
-    const std::string payload(5'000'000, 'x');
+    // instead of closing on unread bytes. Sized via kDrainSafePayloadSize so
+    // the write can't fit entirely into the kernel send buffer regardless of
+    // whether the server is actually draining it.
+    const std::string payload(kDrainSafePayloadSize, 'x');
     REQUIRE_NOTHROW(client.send(payload));
 
     app.stop();
@@ -890,15 +946,11 @@ TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][
     app.wait_for_server_start();
     const auto port = app.port();
 
-    // 32 MiB, not 1 MiB or 100 B: a payload that fits entirely in the
-    // kernel's TCP send buffer means REQUIRE_NOTHROW(client.send(...))
-    // can't tell "the server drained it" apart from "the server closed
-    // without draining and the write merely completed into the buffer
-    // anyway." The default tcp_wmem max varies by host (observed as low as
-    // ~4 MiB, reported elsewhere as up to 6-16 MiB); 32 MiB stays safely
-    // above any of those so the blocking send genuinely has to wait on the
-    // server to keep reading.
-    const std::string drain_payload(32 * 1024 * 1024, 'x');
+    // See kDrainSafePayloadSize: must stay bigger than the kernel's TCP
+    // send-buffer ceiling, or REQUIRE_NOTHROW(client.send(...)) below can't
+    // tell "the server drained it" apart from "the server closed without
+    // draining and the write merely completed into the buffer anyway."
+    const std::string drain_payload(kDrainSafePayloadSize, 'x');
 
     {
         TestClient client(port);
@@ -1221,6 +1273,104 @@ TEST_CASE("max_body_size per-route override applies to a matched-route OPTIONS r
     app.stop();
 }
 
+TEST_CASE("max_body_size per-route override on matched OPTIONS honors the smallest across multiple methods", "[http][max_body_size]")
+{
+    // Regression coverage: the test above only registers one method (POST)
+    // on the URL, so it can't tell apart "walks every matched method" from
+    // "only looks at the first/last one" - the smallest_override loop in
+    // handle_initial()'s matched-OPTIONS branch (routing.h) iterates every
+    // HTTPMethod that matches this URL and keeps the minimum override seen.
+    // Pin the multi-method case directly: two rules on the same URL with
+    // different overrides, where OPTIONS must be capped at the tighter of
+    // the two regardless of which method's rule the walk visits first.
+    SimpleApp app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)
+      .max_body_size(10)([](const request& req) {
+          return req.body;
+      });
+    CROW_ROUTE(app, "/upload")
+      .methods("GET"_method)
+      .max_body_size(4)([]() {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    SECTION("over the tighter (GET's) override, under POST's, is still rejected")
+    {
+        TestClient client(port);
+        const std::string payload(5, 'x'); // > 4 (GET override), <= 10 (POST override)
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: " +
+          std::to_string(payload.size()) + "\r\n"
+                                            "\r\n" +
+          payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+
+    SECTION("within the tighter override still gets the normal auto-response")
+    {
+        TestClient client(port);
+        const std::string payload(3, 'x');
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: " +
+          std::to_string(payload.size()) + "\r\n"
+                                            "\r\n" +
+          payload);
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 204);
+        CHECK(resp.find("Allow: OPTIONS, HEAD, GET, POST") != std::string::npos);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size applies to a catchall route", "[http][max_body_size]")
+{
+    // Regression coverage: effective_max_body_size()'s catch_all branch
+    // returns found.max_body_size_override.value_or(app_default) - for a
+    // genuine catchall dispatch (no per-route override concept applies)
+    // this documents/pins that the app-wide cap always governs catchall
+    // routes. Nothing in the diff registered an actual CROW_CATCHALL_ROUTE,
+    // so this behavior - security-relevant, since a regression here would
+    // silently re-allow unlimited bodies on catchall routes - was unpinned.
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_CATCHALL_ROUTE(app)([&handler_ran](const request&, response& res) {
+        handler_ran = true;
+        res.code = 200;
+    });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+    const std::string payload(100, 'x');
+    client.send(
+      "POST /unmatched HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: " +
+      std::to_string(payload.size()) + "\r\n"
+                                        "\r\n" +
+      payload);
+    CHECK(status_of(client.receive()) == 413);
+    CHECK_FALSE(handler_ran);
+
+    app.stop();
+}
+
 TEST_CASE("max_body_size applies to a within-limit wrong-method request", "[http][max_body_size]")
 {
     // Regression test: only the over-limit wrong-method path ("wrong method
@@ -1296,6 +1446,19 @@ TEST_CASE("SocketAdaptor guards double-close and post-close shutdown", "[http][m
     // A 2nd close(), and any shutdown_*() call after close(), must be a
     // no-op guarded by is_open() rather than operating on an
     // already-closed descriptor a second time.
+    //
+    // Caveat: CHECK_NOTHROW below cannot actually pin the is_open() guards
+    // themselves. SocketAdaptor's close()/shutdown_*() always call asio's
+    // error_code-taking overloads internally and discard the resulting ec,
+    // and those overloads never throw on an already-closed descriptor
+    // either (empirically confirmed: calling them directly, unguarded,
+    // still doesn't throw - it just sets a discarded ec). So a future
+    // change that deletes the is_open() checks would still pass every
+    // assertion here. Pinning the guards for real would require exposing
+    // the discarded ec through the adaptor's API purely for testability,
+    // which isn't worth it for what the guards actually protect against
+    // (an unnecessary syscall on an already-invalid descriptor, not a
+    // crash). Kept as smoke coverage that repeated calls stay safe.
     CHECK_NOTHROW(adaptor.close());
     CHECK_NOTHROW(adaptor.shutdown_write());
     CHECK_NOTHROW(adaptor.shutdown_read());
