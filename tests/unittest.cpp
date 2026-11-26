@@ -1597,6 +1597,102 @@ TEST_CASE("middleware_session")
     app.stop();
 } // middleware_session
 
+TEST_CASE("session_contains_locks_session")
+{
+    static char buf[5012];
+
+    using Session = SessionMiddleware<InMemoryStore>;
+
+    App<crow::CookieParser, Session> app{
+      Session{InMemoryStore{}}};
+
+    std::atomic<bool> holding{false};
+    std::atomic<bool> contains_returned{false};
+    std::atomic<bool> contains_returned_while_held{false};
+
+    CROW_ROUTE(app, "/set")
+    ([&](const request& req) {
+        auto& session = app.get_context<Session>(req);
+        session.set("key", "value");
+        return "ok";
+    });
+
+    // holds the session lock, then waits for the concurrent /contains request
+    CROW_ROUTE(app, "/hold")
+    ([&](const request& req) {
+        auto& session = app.get_context<Session>(req);
+        session.mutex().lock();
+        holding = true;
+        for (int i = 0; i < 200 && !contains_returned; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        contains_returned_while_held = contains_returned.load();
+        session.mutex().unlock();
+        return "held";
+    });
+
+    CROW_ROUTE(app, "/contains")
+    ([&](const request& req) {
+        auto& session = app.get_context<Session>(req);
+        session.contains("key");
+        contains_returned = true;
+        return "checked";
+    });
+
+    auto _ = app.concurrency(4).bindaddr(LOCALHOST_ADDRESS).port(45453).run_async();
+
+    app.wait_for_server_start();
+    asio::io_context ic;
+
+    auto connect = [&](asio::ip::tcp::socket& c) {
+        c.connect(asio::ip::tcp::endpoint(
+          asio::ip::make_address(LOCALHOST_ADDRESS), 45453));
+    };
+
+    std::string cookie = "Cookie: session=";
+
+    // create the session and keep its id, so that both requests below share
+    // the same CachedSession
+    {
+        asio::ip::tcp::socket c(ic);
+        connect(c);
+        c.send(asio::buffer("GET /set\r\n" + cookie + "\r\n\r\n"));
+        c.receive(asio::buffer(buf, 2048));
+        c.close();
+        std::string res(buf);
+
+        const std::regex cookiev_regex("Cookie:\\ssession=(.*?);", std::regex::icase);
+        auto istart = std::sregex_token_iterator(res.begin(), res.end(), cookiev_regex, 1);
+        auto iend = std::sregex_token_iterator();
+        REQUIRE(istart != iend);
+        cookie.append(istart->str());
+        cookie.push_back(';');
+    }
+
+    {
+        asio::ip::tcp::socket c_hold(ic);
+        connect(c_hold);
+        c_hold.send(asio::buffer("GET /hold\r\n" + cookie + "\r\n\r\n"));
+
+        while (!holding)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        asio::ip::tcp::socket c_contains(ic);
+        connect(c_contains);
+        c_contains.send(asio::buffer("GET /contains\r\n" + cookie + "\r\n\r\n"));
+        c_contains.receive(asio::buffer(buf, 2048));
+        c_contains.close();
+
+        c_hold.receive(asio::buffer(buf, 2048));
+        c_hold.close();
+    }
+
+    // contains() reads the same map that set() writes, so it must wait for the
+    // session lock instead of returning while another request holds it
+    CHECK(contains_returned_while_held == false);
+
+    app.stop();
+} // session_contains_locks_session
+
 
 TEST_CASE("bug_quick_repeated_request")
 {
