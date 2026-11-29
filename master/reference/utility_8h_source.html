@@ -937,7 +937,7 @@ $(function(){initNavTree('utility_8h_source.html','',''); });
 <div class="line"><a id="l00834" name="l00834"></a><span class="lineno">  834</span>        <span class="keyword">inline</span> <span class="keyword">static</span> T lexical_cast(<span class="keyword">const</span> U&amp; v)</div>
 <div class="line"><a id="l00835" name="l00835"></a><span class="lineno">  835</span>        {</div>
 <div class="line"><a id="l00836" name="l00836"></a><span class="lineno">  836</span>            std::stringstream stream;</div>
-<div class="line"><a id="l00837" name="l00837"></a><span class="lineno">  837</span>            T res;</div>
+<div class="line"><a id="l00837" name="l00837"></a><span class="lineno">  837</span>            T res{};</div>
 <div class="line"><a id="l00838" name="l00838"></a><span class="lineno">  838</span> </div>
 <div class="line"><a id="l00839" name="l00839"></a><span class="lineno">  839</span>            stream &lt;&lt; v;</div>
 <div class="line"><a id="l00840" name="l00840"></a><span class="lineno">  840</span>            stream &gt;&gt; res;</div>
@@ -949,7 +949,7 @@ $(function(){initNavTree('utility_8h_source.html','',''); });
 <div class="line"><a id="l00846" name="l00846"></a><span class="lineno">  846</span>        <span class="keyword">inline</span> <span class="keyword">static</span> T lexical_cast(<span class="keyword">const</span> <span class="keywordtype">char</span>* v, <span class="keywordtype">size_t</span> count)</div>
 <div class="line"><a id="l00847" name="l00847"></a><span class="lineno">  847</span>        {</div>
 <div class="line"><a id="l00848" name="l00848"></a><span class="lineno">  848</span>            std::stringstream stream;</div>
-<div class="line"><a id="l00849" name="l00849"></a><span class="lineno">  849</span>            T res;</div>
+<div class="line"><a id="l00849" name="l00849"></a><span class="lineno">  849</span>            T res{};</div>
 <div class="line"><a id="l00850" name="l00850"></a><span class="lineno">  850</span> </div>
 <div class="line"><a id="l00851" name="l00851"></a><span class="lineno">  851</span>            stream.write(v, count);</div>
 <div class="line"><a id="l00852" name="l00852"></a><span class="lineno">  852</span>            stream &gt;&gt; res;</div>
