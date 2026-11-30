@@ -246,6 +246,8 @@ namespace crow
             bool contains(const std::string& key)
             {
                 if (!node) return false;
+                rc_lock l(node->mutex);
+
                 return node->entries.find(key) != node->entries.end();
             }
 
