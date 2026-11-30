@@ -3375,6 +3375,33 @@ TEST_CASE("reset_connections_do_not_crash_workers")
     CHECK(counter.crashes() == 0);
 } // reset_connections_do_not_crash_workers
 
+TEST_CASE("response_ended_after_handler_returned")
+{
+    // The handler returns without ending the response, and the response is ended
+    // later on the connection's io_context, as in a long poll (issue #1311).
+    SimpleApp app;
+    CROW_ROUTE(app, "/")
+    ([](const crow::request& req, crow::response& res) {
+        asio::post(*req.io_context, [&res] {
+            res.end("ended later");
+        });
+    });
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    // HTTP/1.1 keeps the connection open after the response, HTTP/1.0 closes it.
+    for (const std::string request : {"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                                      "GET / HTTP/1.0\r\n\r\n"})
+    {
+        HttpClient client(LOCALHOST_ADDRESS, app.port());
+        client.send(request);
+        const std::string response = client.receive();
+        CHECK(response.find("200 OK") != std::string::npos);
+        CHECK(response.find("ended later") != std::string::npos);
+    }
+    app.stop();
+} // response_ended_after_handler_returned
+
 TEST_CASE("timeout")
 {
     auto test_timeout = [](const std::uint8_t timeout) {

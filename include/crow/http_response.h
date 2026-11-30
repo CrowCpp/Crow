@@ -263,7 +263,12 @@ namespace crow
                 }
                 if (complete_request_handler_)
                 {
-                    complete_request_handler_();
+                    // The handler may hold the last reference to the connection that owns
+                    // this response, and the connection clears it while it runs. Call it
+                    // from a local copy so it stays alive until it returns.
+                    auto handler = std::move(complete_request_handler_);
+                    complete_request_handler_ = nullptr;
+                    handler();
                 }
             }
         }
