@@ -3609,6 +3609,46 @@ TEST_CASE("chunk_extension_rejects_bare_lf")
     app.stop();
 }
 
+TEST_CASE("duplicate_host_header_is_rejected")
+{
+    SimpleApp app;
+    std::atomic<int> handler_hits{0};
+    CROW_ROUTE(app, "/")
+    ([&] {
+        handler_hits++;
+        return "A";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+
+    app.wait_for_server_start();
+
+    // Two Host headers leave the authority ambiguous, so the request must not reach the router.
+    auto res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                                   "GET / HTTP/1.1\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    // Header names are case-insensitive, so this is the same duplicate.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.1\r\nhost: first.example\r\nHOST: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    // HTTP/1.0 does not have to carry a Host header, but two of them are still ambiguous.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.0\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    CHECK(handler_hits == 0);
+
+    // A single Host header is still served.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.1\r\nhost: first.example\r\n\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(handler_hits == 1);
+
+    app.stop();
+}
+
 TEST_CASE("unix_socket")
 {
     static char buf[2048];
