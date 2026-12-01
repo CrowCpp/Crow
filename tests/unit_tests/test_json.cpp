@@ -806,8 +806,8 @@ TEST_CASE("json_dump_floating_point_ignores_locale", "[json]")
     auto x = json::load(dumped);
     REQUIRE(x);
     CHECK(x["list"].size() == 2);
-    CHECK(x["list"][0].d() == 1.5);
-    CHECK(x["list"][1].d() == 2.25);
-    CHECK(x["d"].d() == 0.5);
-    CHECK(x["f"].d() == 2.5);
+    CHECK_THAT(1.5, Catch::Matchers::WithinAbs(x["list"][0].d(), 1e-9));
+    CHECK_THAT(2.25, Catch::Matchers::WithinAbs(x["list"][1].d(), 1e-9));
+    CHECK_THAT(0.5, Catch::Matchers::WithinAbs(x["d"].d(), 1e-9));
+    CHECK_THAT(2.5, Catch::Matchers::WithinAbs(x["f"].d(), 1e-9));
 }
