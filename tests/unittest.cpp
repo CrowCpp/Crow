@@ -158,8 +158,10 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
     struct Handler
     {
         void handle_url() {}
-        void handle_header() {}
+        int handle_header() { return 0; }
         void handle() {}
+        void mark_payload_too_large() {}
+        bool parser_should_abort() const { return false; }
     };
 
     const std::string head = "GET /searchpath";
