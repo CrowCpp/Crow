@@ -141,7 +141,6 @@ namespace crow
         /// Apply `max_body_size` before 100-continue. Return 1 to skip the body (F_SKIPBODY).
         int handle_header()
         {
-            payload_too_large_ = false;
             const uint64_t limit = handler_->effective_max_body_size(*routing_handle_result_);
             parser_.set_max_body_size(limit);
 
@@ -149,7 +148,7 @@ namespace crow
             if (parser_.content_length != CROW_ULLONG_MAX &&
                 limit != UINT64_MAX && parser_.content_length > limit)
             {
-                payload_too_large_ = true;
+                parser_.mark_payload_too_large();
                 return 1;
             }
 
@@ -173,21 +172,6 @@ namespace crow
                 complete_request();
             }
             return 0;
-        }
-
-        /// Mark the current request as rejected for exceeding max_body_size.
-        /// This only sets the flag: handle()/complete_request() (and the
-        /// response write) run later, from do_read() after
-        /// http_parser_execute() has returned, so the write never blocks
-        /// inside a parser callback.
-        void mark_payload_too_large()
-        {
-            payload_too_large_ = true;
-        }
-
-        bool parser_should_abort() const
-        {
-            return payload_too_large_;
         }
 
         void handle()
@@ -487,6 +471,7 @@ namespace crow
                   if (!ec)
                   {
                       bool ret = self->parser_.feed(self->buffer_.data(), bytes_transferred);
+                      self->payload_too_large_ = self->parser_.payload_too_large();
                       if (ret && self->adaptor_.is_open())
                       {
                           error_while_reading = false;

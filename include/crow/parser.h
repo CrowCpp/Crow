@@ -96,7 +96,7 @@ namespace crow
                 // response write) run later, once http_parser_execute() has
                 // returned (see Connection::do_read()), so a write never blocks
                 // inside this callback.
-                self->handler_->mark_payload_too_large();
+                self->mark_payload_too_large();
                 return 1;
             }
             self->req.body.insert(self->req.body.end(), at, at + length);
@@ -111,12 +111,12 @@ namespace crow
             // A request rejected for exceeding max_body_size is completed later
             // from do_read(), after http_parser_execute() has returned, so the
             // response write never blocks inside this callback.
-            if (!self->handler_->parser_should_abort())
+            if (!self->payload_too_large())
             {
                 self->process_message();
             }
             // Stop so leftover skipped-body bytes are not parsed as the next request.
-            return self->handler_->parser_should_abort() ? 1 : 0;
+            return self->payload_too_large() ? 1 : 0;
         }
         HTTPParser(Handler* handler):
           http_parser(),
@@ -165,12 +165,24 @@ namespace crow
             message_complete = false;
             body_bytes_ = 0;
             max_body_size_ = UINT64_MAX;
+            payload_too_large_ = false;
             state = CROW_NEW_MESSAGE();
         }
 
         void set_max_body_size(uint64_t bytes)
         {
             max_body_size_ = bytes;
+        }
+
+        /// Mark the current request as rejected for exceeding max_body_size.
+        void mark_payload_too_large()
+        {
+            payload_too_large_ = true;
+        }
+
+        bool payload_too_large() const
+        {
+            return payload_too_large_;
         }
 
         inline void process_url()
@@ -217,6 +229,7 @@ namespace crow
         bool message_complete = false;
         uint64_t body_bytes_{0};
         uint64_t max_body_size_{UINT64_MAX};
+        bool payload_too_large_{false};
         std::string header_field;
         std::string header_value;
 

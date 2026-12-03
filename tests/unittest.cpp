@@ -160,8 +160,6 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
         void handle_url() {}
         int handle_header() { return 0; }
         void handle() {}
-        void mark_payload_too_large() {}
-        bool parser_should_abort() const { return false; }
     };
 
     const std::string head = "GET /searchpath";
@@ -189,6 +187,38 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
         CHECK((q != nullptr && std::string(q) == "secret"));
     }
 } // QueryStringKeptOutOfUrlAcrossReads
+
+TEST_CASE("HTTPParser tracks an oversized body without handler hooks")
+{
+    // The payload-too-large state belongs to the parser, so a Handler only
+    // needs to implement handle_url()/handle_header()/handle().
+    struct Handler
+    {
+        void handle_url() {}
+        int handle_header() { return 0; }
+        void handle() {}
+    };
+
+    Handler h;
+    HTTPParser<Handler> parser(&h);
+    parser.set_max_body_size(4);
+
+    const std::string fitting =
+      "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd";
+    CHECK(parser.feed(fitting.data(), static_cast<int>(fitting.size())));
+    CHECK_FALSE(parser.payload_too_large());
+    CHECK(parser.req.body == "abcd");
+
+    parser.clear();
+    CHECK_FALSE(parser.payload_too_large());
+
+    parser.set_max_body_size(4);
+    const std::string oversized =
+      "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcde";
+    CHECK_FALSE(parser.feed(oversized.data(), static_cast<int>(oversized.size())));
+    CHECK(parser.payload_too_large());
+    CHECK(parser.req.body.empty());
+} // HTTPParser tracks an oversized body without handler hooks
 
 TEST_CASE("ParameterTagging")
 {

@@ -6,11 +6,7 @@ struct DummyHandler {
     void handle_url() {}
     int handle_header() { return 0; }
     void handle() {}
-    void mark_payload_too_large() { payload_too_large = true; }
-    bool parser_should_abort() const { return payload_too_large; }
     size_t stream_threshold() { return 1024*1024; }
-
-    bool payload_too_large = false;
 };
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
