@@ -39,7 +39,7 @@ namespace crow
     using tcp = asio::ip::tcp;
 
 #ifdef CROW_ENABLE_DEBUG
-    static std::atomic<int> connectionCount;
+    inline std::atomic<int> connectionCount{0};
 #endif
 
     /// An HTTP connection.
