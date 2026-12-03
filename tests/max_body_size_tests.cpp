@@ -236,11 +236,9 @@ TEST_CASE("max_body_size advertised length", "[http][max_body_size]")
 
     SECTION("Expect 100-continue is sent for a within-cap body")
     {
-        // Only the over-cap suppression case was pinned; without this, a
-        // regression that stops sending 100 Continue for a perfectly valid,
-        // under-limit body (which would make an RFC 7231 section 8.2
-        // compliant client withhold the body and hang) would ship
-        // undetected.
+        // Pins the under-limit case: a regression that stops sending
+        // 100 Continue for a valid body would make an RFC 7231 section 8.2
+        // compliant client withhold the body and hang.
         handler_ran = false;
         const auto resp = post("/upload", "hello", "Expect: 100-continue\r\n");
         CHECK(resp.find("100 Continue") != std::string::npos);
@@ -793,14 +791,13 @@ TEST_CASE("max_body_size over-limit upload can still be written and the 413 read
 
 TEST_CASE("max_body_size 413 lingers instead of closing even with a small stream_threshold", "[http][max_body_size]")
 {
-    // Regression test: complete_request() has two response-writing paths,
-    // chosen by stream_threshold(), and do_write_general()'s streamed branch
-    // used to shut the socket down outright once close_connection_ was set -
-    // including for the 413 response itself - racing ahead of do_read()'s
-    // linger_close() drain. The default-sized threshold (1 MiB) never routes
-    // a small 413 body through the streamed path, so the race was latent
-    // unless an app set a small stream_threshold(); this pins it down
-    // explicitly.
+    // Pins the interaction between complete_request()'s two response-writing
+    // paths, chosen by stream_threshold(), and the linger drain: the streamed
+    // branch in do_write_general() must not shut the socket down when
+    // close_connection_ is set, because a 413 still needs do_read()'s
+    // linger_close() to drain the unread body. The default 1 MiB threshold
+    // never routes a small 413 body through the streamed path, so the test
+    // sets stream_threshold(1) to exercise it.
     std::atomic<bool> handler_ran{false};
     SimpleApp app;
     app.max_body_size(8);
@@ -914,10 +911,9 @@ TEST_CASE("max_body_size small over-limit response does not leak the connection"
     } // client socket closes here
 
     // Must exceed the server's 5 s linger-drain bound with margin, or a
-    // slow/loaded CI run can time out this poll before the server's own
-    // (correct) drain-then-close completes. 1 s of margin proved too thin
-    // for a loaded CI box; match TestClient::receive()'s own 8 s deadline
-    // (5 s bound + 3 s margin) above, rather than a smaller ad hoc value.
+    // slow/loaded CI run can time out this poll before the drain-then-close
+    // completes. Use the same 8 s deadline as TestClient::receive() (5 s
+    // bound + 3 s margin) above rather than a smaller ad hoc value.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (crow::connectionCount > baseline && std::chrono::steady_clock::now() < deadline)
     {
@@ -930,11 +926,11 @@ TEST_CASE("max_body_size small over-limit response does not leak the connection"
 
 TEST_CASE("unmatched HEAD/OPTIONS bypass catchall and app before-handlers", "[http][max_body_size]")
 {
-    // Master routing behavior: an unmatched HEAD or OPTIONS is answered with
-    // 404 in handle_initial() as soon as the URL is parsed, so the body is
-    // not read, CROW_CATCHALL_ROUTE does not run, and app-wide
-    // before-handlers do not run. Only the global after-handlers run for the
-    // early-completed request.
+    // An unmatched HEAD or OPTIONS is answered with 404 in handle_initial()
+    // as soon as the URL is parsed, so the body is not read,
+    // CROW_CATCHALL_ROUTE does not run, and app-wide before-handlers do not
+    // run. Only the global after-handlers run for the early-completed
+    // request.
     struct ProbeMiddleware
     {
         std::atomic<bool> before{false};
@@ -1033,11 +1029,10 @@ TEST_CASE("max_body_size app-level cap re-applies on a 2nd keep-alive request", 
 
 TEST_CASE("a handler calling res.clear() keeps a HEAD response bodyless", "[http][max_body_size]")
 {
-    // Regression test for response::clear() resetting skip_body and
-    // manual_length_header: both describe the request (a HEAD response must
-    // not carry a body) rather than the response payload, so clearing a
-    // response inside a handler must not turn the HEAD response into one
-    // with a body.
+    // response::clear() must leave skip_body and manual_length_header alone:
+    // both describe the request (a HEAD response must not carry a body)
+    // rather than the response payload, so clearing a response inside a
+    // handler must not turn the HEAD response into one with a body.
     SimpleApp app;
 
     CROW_ROUTE(app, "/clear")
@@ -1152,13 +1147,12 @@ TEST_CASE("max_body_size applies to a matched-route HEAD/OPTIONS request", "[htt
 
 TEST_CASE("Expect: 100-continue does not downgrade a deferred 404/405 to 200", "[http][max_body_size]")
 {
-    // Regression test: handle_header()'s "100 Continue" write went through
-    // do_write_sync(), which used to unconditionally clear res - wiping out
-    // the 404/405 that handle_initial() had already recorded on res (with
-    // catch_all = true, no res.end() yet) for an unmatched route/method,
-    // deferred so the max_body_size cap and linger-drain can still apply to
-    // it (see "unmatched URL still applies the app limit" above). Without a
-    // guard on that clear, both requests below get 200 OK instead.
+    // handle_header()'s "100 Continue" write goes through do_write_sync(),
+    // which must not clear res: handle_initial() may already have recorded a
+    // deferred 404/405 there (catch_all = true, no res.end() yet) for an
+    // unmatched route/method, so the max_body_size cap and linger-drain can
+    // still apply to it (see "unmatched URL still applies the app limit"
+    // above). Without the guard, both requests below get 200 OK instead.
     SimpleApp app;
     app.max_body_size(1000);
 
@@ -1264,13 +1258,10 @@ TEST_CASE("max_body_size per-route override does not affect a matched-route OPTI
 
 TEST_CASE("max_body_size applies to a catchall route", "[http][max_body_size]")
 {
-    // Regression coverage: effective_max_body_size()'s catch_all branch
-    // returns app_default - for a genuine catchall dispatch (no per-route
-    // override concept applies) this documents/pins that the app-wide cap
-    // always governs catchall routes. Nothing in the diff registered an
-    // actual CROW_CATCHALL_ROUTE,
-    // so this behavior - security-relevant, since a regression here would
-    // silently re-allow unlimited bodies on catchall routes - was unpinned.
+    // Pins effective_max_body_size()'s catch_all branch: a genuine catchall
+    // dispatch has no per-route override, so the app-wide cap always governs
+    // catchall routes. This is security-relevant: a regression here would
+    // silently re-allow unlimited bodies on catchall routes.
     std::atomic<bool> handler_ran{false};
     SimpleApp app;
     app.max_body_size(8);
@@ -1301,10 +1292,10 @@ TEST_CASE("max_body_size applies to a catchall route", "[http][max_body_size]")
 
 TEST_CASE("max_body_size applies to a within-limit wrong-method request", "[http][max_body_size]")
 {
-    // Regression test: only the over-limit wrong-method path ("wrong method
-    // still applies the app limit" above) was pinned. A within-limit body on
-    // a wrong-method request should still be read into req.body before the
-    // deferred 405 is written via the catch-all path.
+    // Pins the within-limit wrong-method case (the over-limit one is covered
+    // by "wrong method still applies the app limit" above): the body must
+    // still be read into req.body before the deferred 405 is written via the
+    // catch-all path.
     struct BodyCaptureMiddleware
     {
         std::mutex mutex;

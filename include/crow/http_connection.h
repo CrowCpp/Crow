@@ -191,8 +191,8 @@ namespace crow
             {
                 req_.body.clear();
                 res = response(status::PAYLOAD_TOO_LARGE);
-                // Explicit, rather than relying on response::operator=(&&) happening to
-                // omit skip_body: a HEAD request must never get a body, even on 413.
+                // response::operator=(&&) does not copy skip_body; set it explicitly
+                // so a HEAD request never gets a body, even on 413.
                 res.skip_body = (req_.method == HTTPMethod::Head);
                 res.set_header("Connection", "close");
                 res.end();
