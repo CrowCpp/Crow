@@ -1702,28 +1702,12 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 else
                 {
                     bool rules_matched = false;
-                    // The smallest per-route .max_body_size() override among
-                    // the methods that match this URL (if any), so this
-                    // auto-generated OPTIONS response is capped at least as
-                    // tightly as any of the route's own methods, instead of
-                    // always falling back to the app-wide default. Recorded
-                    // on found separately from rule_index/method (see
-                    // routing_handle_result), which stay at their defaults
-                    // here for the other consumers keyed on them.
-                    std::optional<uint64_t> smallest_override;
                     for (int i = 0; i < static_cast<int>(HTTPMethod::InternalMethodCount); i++)
                     {
                         size_t rule_index = per_methods_[i].trie.find(req.url).rule_index;
                         if (rule_index)
                         {
                             rules_matched = true;
-
-                            const BaseRule* rule = per_methods_[i].rules[rule_index];
-                            if (rule && rule->max_body_size_override_ &&
-                                (!smallest_override || *rule->max_body_size_override_ < *smallest_override))
-                            {
-                                smallest_override = rule->max_body_size_override_;
-                            }
 
                             if (static_cast<int>(HTTPMethod::Head) == i)
                                 continue; // HEAD is always allowed
@@ -1742,7 +1726,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                         res.set_header("Allow", allow);
                         res.end();
                         found->method = method_actual;
-                        found->max_body_size_override = smallest_override;
                         return found;
                     }
                     else
@@ -1924,15 +1907,16 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
         /// Effective request body limit for a `handle_initial()` result.
         ///
-        /// 404, 405, and slash-redirect use `app_default`. A matched-route
-        /// OPTIONS auto-response uses the smallest override among the
-        /// route's own methods when any is set (found.max_body_size_override),
-        /// otherwise `app_default` - same as unmatched OPTIONS. A matched
-        /// rule uses its own override when set, otherwise `app_default`.
+        /// 404, 405, slash-redirect, and the matched-route OPTIONS
+        /// auto-response use `app_default`: no dispatched route owns the
+        /// request, so there is no per-route override to apply. An
+        /// auto-generated OPTIONS response is answered from the headers and
+        /// never stores a body anyway. A matched rule uses its own override
+        /// when set, otherwise `app_default`.
         uint64_t effective_max_body_size(const routing_handle_result& found, uint64_t app_default) const
         {
             if (found.catch_all || found.rule_index < RULE_SPECIAL_COUNT)
-                return found.max_body_size_override.value_or(app_default);
+                return app_default;
             if (found.method >= HTTPMethod::InternalMethodCount)
                 return app_default;
             const auto& rules = per_methods_[static_cast<int>(found.method)].rules;

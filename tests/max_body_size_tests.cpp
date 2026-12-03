@@ -1227,13 +1227,12 @@ TEST_CASE("Expect: 100-continue does not downgrade a deferred 404/405 to 200", "
     app.stop();
 }
 
-TEST_CASE("max_body_size per-route override applies to a matched-route OPTIONS request", "[http][max_body_size]")
+TEST_CASE("max_body_size per-route override does not affect a matched-route OPTIONS auto-response", "[http][max_body_size]")
 {
-    // Regression test: handle_initial()'s matched-OPTIONS branch left
-    // found->rule_index/method at their defaults, so effective_max_body_size()
-    // always fell back to the app-wide cap for OPTIONS - silently ignoring a
-    // tighter per-route .max_body_size() override that the same route
-    // enforces for its other methods.
+    // An auto-generated OPTIONS response is answered from the headers alone;
+    // the body is never stored or routed, so only the app-wide limit decides
+    // between the normal 204 and a 413. A route's .max_body_size() override
+    // must neither tighten nor widen that decision.
     SimpleApp app;
     app.max_body_size(1000);
 
@@ -1242,29 +1241,20 @@ TEST_CASE("max_body_size per-route override applies to a matched-route OPTIONS r
       .max_body_size(10)([](const request& req) {
           return req.body;
       });
+    CROW_ROUTE(app, "/wide")
+      .methods("POST"_method)
+      .max_body_size(100000)([](const request& req) {
+          return req.body;
+      });
 
     auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
     app.wait_for_server_start();
     const auto port = app.port();
 
-    SECTION("over the route's override, under the app cap, is rejected")
+    SECTION("a tighter route override does not reject a body the app cap allows")
     {
         TestClient client(port);
-        const std::string payload(500, 'x'); // > 10 (route override), < 1000 (app default)
-        client.send(
-          "OPTIONS /upload HTTP/1.1\r\n"
-          "Host: localhost\r\n"
-          "Content-Length: " +
-          std::to_string(payload.size()) + "\r\n"
-                                            "\r\n" +
-          payload);
-        CHECK(status_of(client.receive()) == 413);
-    }
-
-    SECTION("within the route's override still gets the normal auto-response")
-    {
-        TestClient client(port);
-        const std::string payload(5, 'x');
+        const std::string payload(500, 'x'); // > 10 (route override), < 1000 (app cap)
         client.send(
           "OPTIONS /upload HTTP/1.1\r\n"
           "Host: localhost\r\n"
@@ -1277,43 +1267,12 @@ TEST_CASE("max_body_size per-route override applies to a matched-route OPTIONS r
         CHECK(resp.find("Allow: OPTIONS, HEAD, POST") != std::string::npos);
     }
 
-    app.stop();
-}
-
-TEST_CASE("max_body_size per-route override on matched OPTIONS honors the smallest across multiple methods", "[http][max_body_size]")
-{
-    // Regression coverage: the test above only registers one method (POST)
-    // on the URL, so it can't tell apart "walks every matched method" from
-    // "only looks at the first/last one" - the smallest_override loop in
-    // handle_initial()'s matched-OPTIONS branch (routing.h) iterates every
-    // HTTPMethod that matches this URL and keeps the minimum override seen.
-    // Pin the multi-method case directly: two rules on the same URL with
-    // different overrides, where OPTIONS must be capped at the tighter of
-    // the two regardless of which method's rule the walk visits first.
-    SimpleApp app;
-    app.max_body_size(1000);
-
-    CROW_ROUTE(app, "/upload")
-      .methods("POST"_method)
-      .max_body_size(10)([](const request& req) {
-          return req.body;
-      });
-    CROW_ROUTE(app, "/upload")
-      .methods("GET"_method)
-      .max_body_size(4)([]() {
-          return "ok";
-      });
-
-    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
-    app.wait_for_server_start();
-    const auto port = app.port();
-
-    SECTION("over the tighter (GET's) override, under POST's, is still rejected")
+    SECTION("a looser route override does not widen the app cap")
     {
         TestClient client(port);
-        const std::string payload(5, 'x'); // > 4 (GET override), <= 10 (POST override)
+        const std::string payload(5000, 'x'); // > 1000 (app cap), < 100000 (route override)
         client.send(
-          "OPTIONS /upload HTTP/1.1\r\n"
+          "OPTIONS /wide HTTP/1.1\r\n"
           "Host: localhost\r\n"
           "Content-Length: " +
           std::to_string(payload.size()) + "\r\n"
@@ -1322,32 +1281,17 @@ TEST_CASE("max_body_size per-route override on matched OPTIONS honors the smalle
         CHECK(status_of(client.receive()) == 413);
     }
 
-    SECTION("within the tighter override still gets the normal auto-response")
-    {
-        TestClient client(port);
-        const std::string payload(3, 'x');
-        client.send(
-          "OPTIONS /upload HTTP/1.1\r\n"
-          "Host: localhost\r\n"
-          "Content-Length: " +
-          std::to_string(payload.size()) + "\r\n"
-                                            "\r\n" +
-          payload);
-        const auto resp = client.receive();
-        CHECK(status_of(resp) == 204);
-        CHECK(resp.find("Allow: OPTIONS, HEAD, GET, POST") != std::string::npos);
-    }
-
     app.stop();
 }
+
 
 TEST_CASE("max_body_size applies to a catchall route", "[http][max_body_size]")
 {
     // Regression coverage: effective_max_body_size()'s catch_all branch
-    // returns found.max_body_size_override.value_or(app_default) - for a
-    // genuine catchall dispatch (no per-route override concept applies)
-    // this documents/pins that the app-wide cap always governs catchall
-    // routes. Nothing in the diff registered an actual CROW_CATCHALL_ROUTE,
+    // returns app_default - for a genuine catchall dispatch (no per-route
+    // override concept applies) this documents/pins that the app-wide cap
+    // always governs catchall routes. Nothing in the diff registered an
+    // actual CROW_CATCHALL_ROUTE,
     // so this behavior - security-relevant, since a regression here would
     // silently re-allow unlimited bodies on catchall routes - was unpinned.
     std::atomic<bool> handler_ran{false};
