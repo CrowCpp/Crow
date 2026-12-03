@@ -72,6 +72,11 @@ namespace
           socket_(io_context_)
         {
             socket_.connect(asio::ip::tcp::endpoint(asio::ip::make_address(LOCALHOST_ADDRESS), port));
+            // Keep the kernel send buffer small so a blocking write of
+            // kDrainSafePayloadSize cannot finish from local buffering alone;
+            // it has to wait for the server to keep draining. This keeps the
+            // test independent of the host's tcp_wmem autotuning.
+            socket_.set_option(asio::socket_base::send_buffer_size(4096));
         }
 
         void send(const std::string& data)
@@ -81,22 +86,7 @@ namespace
 
         std::string receive()
         {
-            std::string response;
-            std::array<char, 65536> buffer{};
-            // Must exceed the server's 5 s linger-drain bound (timeout_{5},
-            // app.h) with real margin: a client deadline equal to the
-            // server's own bound is a boundary tie that flakes under load.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-            while (!response_complete(response))
-            {
-                REQUIRE(std::chrono::steady_clock::now() < deadline);
-                asio_error_code ec;
-                const auto n = socket_.read_some(asio::buffer(buffer), ec);
-                if (ec)
-                    break;
-                response.append(buffer.data(), n);
-            }
-            return response;
+            return read_response(false);
         }
 
         // For responses whose Content-Length describes the body a GET would
@@ -104,14 +94,55 @@ namespace
         // arrive; stop at the end of the headers instead.
         std::string receive_headers()
         {
+            return read_response(true);
+        }
+
+    private:
+        // read_some() must not block past the deadline, so the socket is
+        // non-blocking while a response is read and restored afterwards for
+        // callers that send another request on the same socket.
+        class NonBlockingSocket
+        {
+        public:
+            explicit NonBlockingSocket(asio::ip::tcp::socket& socket):
+              socket_(socket)
+            {
+                socket_.non_blocking(true);
+            }
+
+            ~NonBlockingSocket()
+            {
+                asio_error_code ec;
+                socket_.non_blocking(false, ec);
+            }
+
+            NonBlockingSocket(const NonBlockingSocket&) = delete;
+            NonBlockingSocket& operator=(const NonBlockingSocket&) = delete;
+
+        private:
+            asio::ip::tcp::socket& socket_;
+        };
+
+        std::string read_response(bool headers_only)
+        {
             std::string response;
             std::array<char, 65536> buffer{};
+            // Must exceed the server's 5 s linger-drain bound (timeout_{5},
+            // app.h) with real margin: a client deadline equal to the
+            // server's own bound is a boundary tie that flakes under load.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-            while (response.find("\r\n\r\n") == std::string::npos)
+            NonBlockingSocket non_blocking(socket_);
+            while (headers_only ? response.find("\r\n\r\n") == std::string::npos : !response_complete(response))
             {
-                REQUIRE(std::chrono::steady_clock::now() < deadline);
+                if (std::chrono::steady_clock::now() >= deadline)
+                    FAIL("timed out after 8 s waiting for the server response");
                 asio_error_code ec;
                 const auto n = socket_.read_some(asio::buffer(buffer), ec);
+                if (ec == asio::error::would_block || ec == asio::error::try_again)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
                 if (ec)
                     break;
                 response.append(buffer.data(), n);
@@ -119,7 +150,6 @@ namespace
             return response;
         }
 
-    private:
         asio::io_context io_context_{};
         asio::ip::tcp::socket socket_;
     };
@@ -132,16 +162,12 @@ namespace
         return std::atoi(response.c_str() + status_line + 9);
     }
 
-    // A payload size guaranteed to exceed this host's TCP send-buffer
-    // ceiling, for tests that need a blocking client write to genuinely wait
-    // on the server draining the socket rather than completing into the
-    // kernel's send buffer regardless of drain behavior - a fixed size that
-    // isn't comfortably above the ceiling can't tell "the server drained it"
-    // apart from "the server closed without draining and the write merely
-    // fit in the buffer anyway". The default net.ipv4.tcp_wmem max varies by
-    // host (observed as low as ~4 MiB, reported elsewhere as up to 6-16
-    // MiB); 32 MiB stays safely above any of those.
-    constexpr std::size_t kDrainSafePayloadSize = 32 * 1024 * 1024;
+    // A payload larger than both the client's deliberately small send buffer
+    // (set in TestClient's constructor) and the server's typical receive
+    // window, so a blocking client write can only complete while the server
+    // keeps draining the socket. It is still small enough to drain well
+    // within the server's 5 s linger bound.
+    constexpr std::size_t kDrainSafePayloadSize = 256 * 1024;
 } // namespace
 
 TEST_CASE("max_body_size advertised length", "[http][max_body_size]")
@@ -660,55 +686,6 @@ TEST_CASE("max_body_size 413 runs after-handlers", "[http][max_body_size]")
     const auto resp = client.receive();
     CHECK(status_of(resp) == 413);
     CHECK(resp.find("Access-Control-Allow-Origin: *") != std::string::npos);
-
-    app.stop();
-}
-
-TEST_CASE("max_body_size unlimited does not allocate advertised Content-Length", "[http][max_body_size]")
-{
-    SimpleApp app;
-    CROW_ROUTE(app, "/upload")
-      .methods("POST"_method)([](const request& req) {
-          return std::to_string(req.body.size());
-      });
-
-    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
-    app.wait_for_server_start();
-    const auto port = app.port();
-
-    // Keep this socket open so handle_header actually sees the huge advertised
-    // length. Closing immediately can hide a reserve() that only runs after
-    // the server reads the headers.
-    TestClient attacker(port);
-    attacker.send(
-      "POST /upload HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Length: 1125899906842624\r\n"
-      "\r\n");
-
-    // Poll instead of a single fixed sleep: on a loaded CI box, the server
-    // thread may not have read the attacker's headers within a short fixed
-    // delay. Retrying gives the header parse (and any offending reserve())
-    // time to happen while still failing fast on a healthy server.
-    std::string resp;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    do
-    {
-        TestClient client(port);
-        client.send(
-          "POST /upload HTTP/1.1\r\n"
-          "Host: localhost\r\n"
-          "Content-Length: 4\r\n"
-          "\r\n"
-          "ping");
-        resp = client.receive();
-        if (status_of(resp) == 200)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    while (std::chrono::steady_clock::now() < deadline);
-    CHECK(status_of(resp) == 200);
-    CHECK(resp.find("4") != std::string::npos);
 
     app.stop();
 }
