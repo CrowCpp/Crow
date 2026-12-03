@@ -88,38 +88,26 @@ namespace crow
 
         void close()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.close(ec);
-            }
+            error_code ec;
+            socket_.close(ec);
         }
 
         void shutdown_readwrite()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.shutdown(asio::socket_base::shutdown_type::shutdown_both, ec);
-            }
+            error_code ec;
+            socket_.shutdown(asio::socket_base::shutdown_type::shutdown_both, ec);
         }
 
         void shutdown_write()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.shutdown(asio::socket_base::shutdown_type::shutdown_send, ec);
-            }
+            error_code ec;
+            socket_.shutdown(asio::socket_base::shutdown_type::shutdown_send, ec);
         }
 
         void shutdown_read()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.shutdown(asio::socket_base::shutdown_type::shutdown_receive, ec);
-            }
+            error_code ec;
+            socket_.shutdown(asio::socket_base::shutdown_type::shutdown_receive, ec);
         }
 
         template<typename F>
@@ -177,38 +165,26 @@ namespace crow
 
         void close()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.close(ec);
-            }
+            error_code ec;
+            socket_.close(ec);
         }
 
         void shutdown_readwrite()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.shutdown(asio::socket_base::shutdown_type::shutdown_both, ec);
-            }
+            error_code ec;
+            socket_.shutdown(asio::socket_base::shutdown_type::shutdown_both, ec);
         }
 
         void shutdown_write()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.shutdown(asio::socket_base::shutdown_type::shutdown_send, ec);
-            }
+            error_code ec;
+            socket_.shutdown(asio::socket_base::shutdown_type::shutdown_send, ec);
         }
 
         void shutdown_read()
         {
-            if (is_open())
-            {
-                error_code ec;
-                socket_.shutdown(asio::socket_base::shutdown_type::shutdown_receive, ec);
-            }
+            error_code ec;
+            socket_.shutdown(asio::socket_base::shutdown_type::shutdown_receive, ec);
         }
 
         template<typename F>
