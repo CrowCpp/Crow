@@ -99,6 +99,26 @@ namespace
             return response;
         }
 
+        // For responses whose Content-Length describes the body a GET would
+        // return (HEAD), response_complete() would wait for bytes that never
+        // arrive; stop at the end of the headers instead.
+        std::string receive_headers()
+        {
+            std::string response;
+            std::array<char, 65536> buffer{};
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            while (response.find("\r\n\r\n") == std::string::npos)
+            {
+                REQUIRE(std::chrono::steady_clock::now() < deadline);
+                asio_error_code ec;
+                const auto n = socket_.read_some(asio::buffer(buffer), ec);
+                if (ec)
+                    break;
+                response.append(buffer.data(), n);
+            }
+            return response;
+        }
+
     private:
         asio::io_context io_context_{};
         asio::ip::tcp::socket socket_;
@@ -1094,6 +1114,57 @@ TEST_CASE("HEAD to an unmatched route does not poison a reused keep-alive connec
     CHECK(status_of(post_resp) == 200);
     CHECK(post_resp.find("Content-Length: " + std::to_string(payload.size())) != std::string::npos);
     CHECK(post_resp.find(payload) != std::string::npos);
+
+    app.stop();
+}
+
+TEST_CASE("a handler calling res.clear() keeps a HEAD response bodyless", "[http][max_body_size]")
+{
+    // Regression test for response::clear() resetting skip_body and
+    // manual_length_header: both describe the request (a HEAD response must
+    // not carry a body) rather than the response payload, so clearing a
+    // response inside a handler must not turn the HEAD response into one
+    // with a body.
+    SimpleApp app;
+
+    CROW_ROUTE(app, "/clear")
+      .methods("GET"_method)([](const request&, response& res) {
+          res.clear();
+          res.write("x");
+          res.end();
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+
+    client.send(
+      "HEAD /clear HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "\r\n");
+    const auto head_resp = client.receive_headers();
+    CHECK(status_of(head_resp) == 200);
+    CHECK(head_resp.find("Content-Length: 1") != std::string::npos);
+    {
+        const auto header_end = head_resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(head_resp.size() == header_end + 4); // no body on a HEAD response
+    }
+
+    client.send(
+      "GET /clear HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "\r\n");
+    const auto get_resp = client.receive();
+    CHECK(status_of(get_resp) == 200);
+    CHECK(get_resp.find("Content-Length: 1") != std::string::npos);
+    {
+        const auto header_end = get_resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(get_resp.substr(header_end + 4) == "x");
+    }
 
     app.stop();
 }
