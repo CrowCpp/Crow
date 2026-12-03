@@ -404,10 +404,7 @@ namespace crow
                     is.read(buf, sizeof(buf));
                 }
             }
-            // A 413 response leaves the read side open for do_read()'s
-            // linger_close() to drain instead of closing here, so a peer still
-            // mid-upload isn't RST'd before it reads the response.
-            if (close_connection_ && !payload_too_large_)
+            if (close_connection_)
             {
                 adaptor_.shutdown_readwrite();
                 adaptor_.close();
@@ -417,13 +414,7 @@ namespace crow
             res.end();
             res.clear();
             buffers_.clear();
-            // See the matching comment in do_write_sync(): a 413'd connection is
-            // never reused for another request, so there's no parser state left
-            // to reset.
-            if (!payload_too_large_)
-            {
-                parser_.clear();
-            }
+            parser_.clear();
         }
 
         void do_write_general()
@@ -469,8 +460,9 @@ namespace crow
                         transferred += to_transfer;
                     }
                 }
-                // See the matching comment in do_write_static(): leave the
-                // close to do_read()'s linger_close() on a 413.
+                // A 413 response leaves the read side open for do_read()'s
+                // linger_close() to drain instead of closing here, so a peer
+                // still mid-upload isn't RST'd before it reads the response.
                 if (close_connection_ && !payload_too_large_)
                 {
                     adaptor_.shutdown_readwrite();
@@ -481,12 +473,7 @@ namespace crow
                 res.end();
                 res.clear();
                 buffers_.clear();
-                // See do_write_sync(): a 413'd connection is never reused, so
-                // there's no parser state left to reset.
-                if (!payload_too_large_)
-                {
-                    parser_.clear();
-                }
+                parser_.clear();
             }
         }
 
@@ -562,15 +549,14 @@ namespace crow
 
         // Discards whatever bytes come in (the count doesn't matter - this is
         // draining, not parsing) and keeps re-reading until the peer closes,
-        // errors, or the deadline timer set by linger_close() fires. Reads
-        // into its own small buffer rather than the parser's buffer_: parsing
-        // has already aborted by the time this runs, so reusing buffer_ would
-        // be safe too, but a dedicated buffer avoids relying on that.
+        // errors, or the deadline timer set by linger_close() fires. Parsing
+        // has already aborted by the time this runs, so buffer_ is free to
+        // reuse.
         void do_linger_read()
         {
             auto self = this->shared_from_this();
             adaptor_.socket().async_read_some(
-              asio::buffer(linger_buffer_),
+              asio::buffer(buffer_),
               [self](const error_code& ec, std::size_t bytes_transferred) {
                   // A peer that finishes uploading and shuts down its send
                   // side (FIN) makes async_read_some() complete with
@@ -622,14 +608,7 @@ namespace crow
             else
             {
                 this->res.clear();
-                if (!this->payload_too_large_)
-                {
-                    this->parser_.clear();
-                }
-                // else: this response is the 413 itself. The connection is
-                // always closed afterwards (never reused for another
-                // request), so there is no keep-alive state left to reset;
-                // skip the clear.
+                this->parser_.clear();
             }
 
             return ec;
@@ -662,13 +641,6 @@ namespace crow
         Handler* handler_;
 
         std::array<char, 4096> buffer_;
-        // Separate from buffer_ so do_linger_read() never shares storage with
-        // the parser's in-flight read, even though the two are never active
-        // at the same time. Sized the same as buffer_ (rather than a smaller
-        // size) so draining a large in-flight body doesn't need so many
-        // async_read_some round trips that a slow peer can outlast the 5 s
-        // linger deadline before the drain finishes.
-        std::array<char, 4096> linger_buffer_;
 
         HTTPParser<Connection> parser_;
         std::unique_ptr<routing_handle_result> routing_handle_result_;
