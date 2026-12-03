@@ -127,13 +127,9 @@ namespace crow
 #endif
 
             routing_handle_result_ = handler_->handle_initial(req_, res);
-            // handle_initial() now marks every unmatched result (404/405,
-            // slash-redirect, unmatched HEAD/OPTIONS) with catch_all = true so
-            // handle_header() still runs and the max_body_size cap applies to it.
-            // The only case that still reaches this early-reject branch is
-            // req_.method being outside HTTPMethod's valid range - routing.h's
-            // "This most likely will never run" defensive fallback - kept here
-            // rather than removed.
+            // If no route is found for the request method, return the response
+            // without parsing or processing anything further. Also covers the
+            // defensive req_.method >= HTTPMethod::InternalMethodCount fallback.
             if (!routing_handle_result_->rule_index && !routing_handle_result_->catch_all && (req_.method != HTTPMethod::Options || routing_handle_result_->method == HTTPMethod::InternalMethodCount))
             {
                 parser_.done();

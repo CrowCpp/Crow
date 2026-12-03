@@ -951,74 +951,70 @@ TEST_CASE("max_body_size small over-limit response does not leak the connection"
     app.stop();
 }
 
-TEST_CASE("max_body_size applies to an unmatched HEAD/OPTIONS request", "[http][max_body_size]")
+TEST_CASE("unmatched HEAD/OPTIONS bypass catchall and app before-handlers", "[http][max_body_size]")
 {
-    // Regression test: handle_initial() used to answer an unmatched HEAD or
-    // OPTIONS with a bare 404 at URL time, before headers even finished
-    // parsing, so the max_body_size check never ran - risking an RST on a
-    // peer still mid-upload instead of a 413 + drain. Unmatched HEAD/OPTIONS
-    // now defer via found->catch_all, just like an unmatched POST/other
-    // method, so the cap and linger-drain apply here too.
-    SimpleApp app;
+    // Master routing behavior: an unmatched HEAD or OPTIONS is answered with
+    // 404 in handle_initial() as soon as the URL is parsed, so the body is
+    // not read, CROW_CATCHALL_ROUTE does not run, and app-wide
+    // before-handlers do not run. Only the global after-handlers run for the
+    // early-completed request.
+    struct ProbeMiddleware
+    {
+        std::atomic<bool> before{false};
+        std::atomic<bool> after{false};
+
+        struct context
+        {};
+
+        void before_handle(request& /*req*/, response& /*res*/, context& /*ctx*/)
+        {
+            before = true;
+        }
+
+        void after_handle(request& /*req*/, response& /*res*/, context& /*ctx*/)
+        {
+            after = true;
+        }
+    };
+
+    std::atomic<bool> catchall_ran{false};
+
+    App<ProbeMiddleware> app;
     app.max_body_size(8);
+
+    CROW_CATCHALL_ROUTE(app)([&catchall_ran](const request&, response& res) {
+        catchall_ran = true;
+        res.code = 200;
+    });
 
     auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
     app.wait_for_server_start();
     const auto port = app.port();
-
-    // See kDrainSafePayloadSize: must stay bigger than the kernel's TCP
-    // send-buffer ceiling, or REQUIRE_NOTHROW(client.send(...)) below can't
-    // tell "the server drained it" apart from "the server closed without
-    // draining and the write merely completed into the buffer anyway."
-    const std::string drain_payload(kDrainSafePayloadSize, 'x');
 
     {
         TestClient client(port);
         client.send(
           "HEAD /missing HTTP/1.1\r\n"
           "Host: localhost\r\n"
-          "Content-Length: " +
-          std::to_string(drain_payload.size()) +
-          "\r\n"
+          "Content-Length: 0\r\n"
           "\r\n");
-        const auto resp = client.receive();
-        CHECK(status_of(resp) == 413);
-        CHECK(resp.find("Connection: close") != std::string::npos);
-        CHECK(resp.find("Content-Length: 0") != std::string::npos);
-        const auto header_end = resp.find("\r\n\r\n");
-        REQUIRE(header_end != std::string::npos);
-        CHECK(resp.size() == header_end + 4); // no body after the headers
-
-        // The client can still write its whole declared body without the
-        // write failing (broken pipe / connection reset), because the
-        // server drains instead of closing on unread bytes.
-        REQUIRE_NOTHROW(client.send(drain_payload));
+        CHECK(status_of(client.receive()) == 404);
+        CHECK_FALSE(catchall_ran.load());
     }
     {
         TestClient client(port);
         client.send(
           "OPTIONS /missing HTTP/1.1\r\n"
           "Host: localhost\r\n"
-          "Content-Length: " +
-          std::to_string(drain_payload.size()) +
-          "\r\n"
+          "Content-Length: 0\r\n"
           "\r\n");
-        const auto resp = client.receive();
-        CHECK(status_of(resp) == 413);
-        CHECK(resp.find("Connection: close") != std::string::npos);
-        // Unlike HEAD, OPTIONS gets a normal 413 body - pin it, not just the
-        // status/close header. write_header_into_buffer() (http_response.h)
-        // fills an empty body from the canned status-line text itself
-        // (statusCodes[413].substr(9)), so the body is "413 Payload Too
-        // Large\r\n", not a bare "Payload Too Large" - verified against the
-        // actual response rather than assumed.
-        const auto header_end = resp.find("\r\n\r\n");
-        REQUIRE(header_end != std::string::npos);
-        CHECK(resp.find("Content-Length: 23") != std::string::npos);
-        CHECK(resp.substr(header_end + 4) == "413 Payload Too Large\r\n");
-
-        REQUIRE_NOTHROW(client.send(drain_payload));
+        CHECK(status_of(client.receive()) == 404);
+        CHECK_FALSE(catchall_ran.load());
     }
+
+    auto& probe = app.get_middleware<ProbeMiddleware>();
+    CHECK_FALSE(probe.before.load());
+    CHECK(probe.after.load());
 
     app.stop();
 }
@@ -1054,66 +1050,6 @@ TEST_CASE("max_body_size app-level cap re-applies on a 2nd keep-alive request", 
     client.send(
       "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n" + payload);
     CHECK(status_of(client.receive()) == 413);
-
-    app.stop();
-}
-
-TEST_CASE("HEAD to an unmatched route does not poison a reused keep-alive connection", "[http][max_body_size]")
-{
-    // Regression test for response::clear() not resetting skip_body /
-    // manual_length_header: an unmatched HEAD is answered via the deferred
-    // 404 path (res.skip_body = true, set in handle_initial()), on a
-    // keep-alive connection, well under any body cap so the connection
-    // isn't closed. If either flag survived into the next request on the
-    // same socket, a later normal POST's response could come back with no
-    // (or a wrong) Content-Length header, or with its body silently dropped.
-    SimpleApp app;
-
-    CROW_ROUTE(app, "/echo")
-      .methods("POST"_method)([](const request& req) {
-          return req.body;
-      });
-
-    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
-    app.wait_for_server_start();
-    const auto port = app.port();
-
-    TestClient client(port);
-
-    client.send(
-      "HEAD /missing HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "\r\n");
-    const auto head_resp = client.receive();
-    CHECK(status_of(head_resp) == 404);
-    CHECK(head_resp.find("Connection: close") == std::string::npos);
-    // Pin the HEAD 404's own body-setup, not just its status/keep-alive:
-    // write_header_into_buffer()'s auto-body fill is itself gated on
-    // !skip_body (http_response.h), so a HEAD response never generates the
-    // canned status-line body in the first place and reports
-    // Content-Length: 0, rather than the length a GET would have sent
-    // (that stricter RFC 7231 3.1 behavior is a pre-existing framework
-    // trait, not something this PR changes - pinned here as-is).
-    CHECK(head_resp.find("Content-Length: 0") != std::string::npos);
-    {
-        const auto header_end = head_resp.find("\r\n\r\n");
-        REQUIRE(header_end != std::string::npos);
-        CHECK(head_resp.size() == header_end + 4); // no body after the headers
-    }
-
-    const std::string payload = "hello world";
-    client.send(
-      "POST /echo HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Length: " +
-      std::to_string(payload.size()) +
-      "\r\n"
-      "\r\n" +
-      payload);
-    const auto post_resp = client.receive();
-    CHECK(status_of(post_resp) == 200);
-    CHECK(post_resp.find("Content-Length: " + std::to_string(payload.size())) != std::string::npos);
-    CHECK(post_resp.find(payload) != std::string::npos);
 
     app.stop();
 }
