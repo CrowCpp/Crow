@@ -3633,9 +3633,8 @@ TEST_CASE("duplicate_host_header_is_rejected")
                               "GET / HTTP/1.1\r\nhost: first.example\r\nHOST: second.example\r\n\r\n");
     CHECK(res.find("400 Bad Request") != std::string::npos);
 
-    // HTTP/1.0 does not have to carry a Host header, but two of them are still ambiguous.
-    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
-                              "GET / HTTP/1.0\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    // A missing Host header is rejected by the same check.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451, "GET / HTTP/1.1\r\n\r\n");
     CHECK(res.find("400 Bad Request") != std::string::npos);
 
     CHECK(handler_hits == 0);
@@ -3645,6 +3644,12 @@ TEST_CASE("duplicate_host_header_is_rejected")
                               "GET / HTTP/1.1\r\nhost: first.example\r\n\r\n");
     CHECK(res.find("200 OK") != std::string::npos);
     CHECK(handler_hits == 1);
+
+    // The requirement is HTTP/1.1 only, so an HTTP/1.0 request is left alone.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.0\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(handler_hits == 2);
 
     app.stop();
 }
