@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <optional>
 
+#include "crow/body_sink.h"
 #include "crow/common.h"
 #include "crow/http_response.h"
 #include "crow/http_request.h"
@@ -165,6 +166,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         std::string name_;
         bool added_{false};
         std::optional<uint64_t> max_body_size_override_;
+        BodySinkFactory body_sink_factory_;
 
         std::unique_ptr<BaseRule> rule_to_upgrade_;
 
@@ -629,6 +631,20 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         self_t& max_body_size(uint64_t bytes)
         {
             static_cast<self_t*>(this)->max_body_size_override_ = bytes;
+            return static_cast<self_t&>(*this);
+        }
+
+        /// Write the request body to a sink while it is received, instead of
+        /// filling `req.body`.
+        ///
+        /// The factory runs after headers, before the body; see `BodySinkFactory`.
+        /// The route handler still runs only after the full body has been
+        /// received. Calling this again (last-call-wins) replaces the factory.
+        /// `crow::FileBodySink::factory(directory)` (`crow/file_body_sink.h`,
+        /// not pulled in by this header) is the built-in file-backed sink.
+        self_t& body_sink(BodySinkFactory factory)
+        {
+            static_cast<self_t*>(this)->body_sink_factory_ = std::move(factory);
             return static_cast<self_t&>(*this);
         }
     };
@@ -1926,6 +1942,32 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             if (!rule || !rule->max_body_size_override_)
                 return app_default;
             return *rule->max_body_size_override_;
+        }
+
+        const BaseRule* matched_rule(const routing_handle_result& found) const
+        {
+            if (found.catch_all || found.rule_index < RULE_SPECIAL_COUNT)
+                return nullptr;
+            if (found.method >= HTTPMethod::InternalMethodCount)
+                return nullptr;
+            const auto& rules = per_methods_[static_cast<int>(found.method)].rules;
+            if (found.rule_index >= rules.size())
+                return nullptr;
+            return rules[found.rule_index];
+        }
+
+        bool uses_body_sink(const routing_handle_result& found) const
+        {
+            const BaseRule* rule = matched_rule(found);
+            return rule && static_cast<bool>(rule->body_sink_factory_);
+        }
+
+        std::unique_ptr<BodySink> make_body_sink(const routing_handle_result& found, const request& req) const
+        {
+            const BaseRule* rule = matched_rule(found);
+            if (!rule || !rule->body_sink_factory_)
+                return nullptr;
+            return rule->body_sink_factory_(req);
         }
 
         std::function<void(crow::response&)>& exception_handler()

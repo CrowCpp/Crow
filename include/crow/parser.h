@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "crow/body_sink.h"
+#include "crow/common.h"
 #include "crow/http_request.h"
 #include "crow/http_parser_merged.h"
 
@@ -96,10 +99,30 @@ namespace crow
                 // response write) run later, once http_parser_execute() has
                 // returned (see Connection::do_read()), so a write never blocks
                 // inside this callback.
-                self->mark_payload_too_large();
+                self->mark_body_error(status::PAYLOAD_TOO_LARGE);
                 return 1;
             }
-            self->req.body.insert(self->req.body.end(), at, at + length);
+            if (self->req.body_sink)
+            {
+                bool ok = false;
+                try
+                {
+                    ok = self->req.body_sink->write(at, length);
+                }
+                catch (...)
+                {
+                    ok = false;
+                }
+                if (!ok)
+                {
+                    self->mark_body_error(status::INTERNAL_SERVER_ERROR);
+                    return 1;
+                }
+            }
+            else
+            {
+                self->req.body.insert(self->req.body.end(), at, at + length);
+            }
             self->body_bytes_ += length;
             return 0;
         }
@@ -108,15 +131,31 @@ namespace crow
             HTTPParser* self = static_cast<HTTPParser*>(self_);
 
             self->message_complete = true;
-            // A request rejected for exceeding max_body_size is completed later
-            // from do_read(), after http_parser_execute() has returned, so the
+            if (self->req.body_sink)
+            {
+                bool ok = false;
+                try
+                {
+                    ok = self->req.body_sink->finish();
+                }
+                catch (...)
+                {
+                    ok = false;
+                }
+                if (!ok)
+                {
+                    self->mark_body_error(status::INTERNAL_SERVER_ERROR);
+                }
+            }
+            // A request rejected for a body error is completed later from
+            // do_read(), after http_parser_execute() has returned, so the
             // response write never blocks inside this callback.
-            if (!self->payload_too_large())
+            if (!self->body_error_status())
             {
                 self->process_message();
             }
             // Stop so leftover skipped-body bytes are not parsed as the next request.
-            return self->payload_too_large() ? 1 : 0;
+            return self->body_error_status() ? 1 : 0;
         }
         HTTPParser(Handler* handler):
           http_parser(),
@@ -165,7 +204,7 @@ namespace crow
             message_complete = false;
             body_bytes_ = 0;
             max_body_size_ = UINT64_MAX;
-            payload_too_large_ = false;
+            body_error_status_ = 0;
             state = CROW_NEW_MESSAGE();
         }
 
@@ -174,15 +213,47 @@ namespace crow
             max_body_size_ = bytes;
         }
 
+        /// `sink` may be null: the factory declining means "keep the body in
+        /// `req.body`", not an error. A factory that wants a 500 should throw.
+        void open_body_sink(std::unique_ptr<BodySink> sink)
+        {
+            req.body_sink = std::move(sink);
+        }
+
+        bool has_incoming_body() const
+        {
+            // Chunked framing always counts as an incoming body, even when it
+            // turns out to be a single terminating zero-size chunk (an empty
+            // chunked body) - intentional, see the guide's "Empty bodies" section.
+            if (flags & F_CHUNKED)
+                return true;
+            return content_length != CROW_ULLONG_MAX && content_length > 0;
+        }
+
+        /// Mark the current request as rejected for a body error (size limit,
+        /// or a body_sink write/finish failure). This only records the status:
+        /// handle()/complete_request() (and the response write) run later,
+        /// once http_parser_execute() has returned (see Connection::do_read()).
+        void mark_body_error(int code)
+        {
+            if (body_error_status_ == 0)
+                body_error_status_ = code;
+        }
+
         /// Mark the current request as rejected for exceeding max_body_size.
         void mark_payload_too_large()
         {
-            payload_too_large_ = true;
+            mark_body_error(status::PAYLOAD_TOO_LARGE);
+        }
+
+        int body_error_status() const
+        {
+            return body_error_status_;
         }
 
         bool payload_too_large() const
         {
-            return payload_too_large_;
+            return body_error_status_ == status::PAYLOAD_TOO_LARGE;
         }
 
         inline void process_url()
@@ -229,7 +300,7 @@ namespace crow
         bool message_complete = false;
         uint64_t body_bytes_{0};
         uint64_t max_body_size_{UINT64_MAX};
-        bool payload_too_large_{false};
+        int body_error_status_{0};
         std::string header_field;
         std::string header_value;
 

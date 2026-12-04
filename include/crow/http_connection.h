@@ -141,6 +141,10 @@ namespace crow
         /// Apply `max_body_size` before 100-continue. Return 1 to skip the body (F_SKIPBODY).
         int handle_header()
         {
+            body_error_status_ = 0;
+            // Set before a body_sink factory can run, so a sink can apply a per-peer policy.
+            req_.remote_ip_address = adaptor_.address();
+
             const uint64_t limit = handler_->effective_max_body_size(*routing_handle_result_);
             parser_.set_max_body_size(limit);
 
@@ -148,8 +152,23 @@ namespace crow
             if (parser_.content_length != CROW_ULLONG_MAX &&
                 limit != UINT64_MAX && parser_.content_length > limit)
             {
+                body_error_status_ = status::PAYLOAD_TOO_LARGE;
                 parser_.mark_payload_too_large();
                 return 1;
+            }
+
+            if (parser_.has_incoming_body() && handler_->uses_body_sink(*routing_handle_result_))
+            {
+                try
+                {
+                    parser_.open_body_sink(handler_->make_body_sink(*routing_handle_result_, req_));
+                }
+                catch (...)
+                {
+                    body_error_status_ = status::INTERNAL_SERVER_ERROR;
+                    parser_.mark_body_error(body_error_status_);
+                    return 1;
+                }
             }
 
             // HTTP 1.1 Expect: 100-continue
@@ -182,17 +201,24 @@ namespace crow
             add_keep_alive_ = false;
 
             req_.io_context = &adaptor_.get_io_context();
-            req_.remote_ip_address = adaptor_.address();
             req_.remote_port = adaptor_.remote_port();
             add_keep_alive_ = req_.keep_alive;
             close_connection_ = req_.close_connection;
 
-            if (payload_too_large_)
+            if (body_error_status_)
             {
                 req_.body.clear();
-                res = response(status::PAYLOAD_TOO_LARGE);
+                // Drop the sink now rather than waiting for parser_.clear(),
+                // which is skipped below (do_write_sync() et al.) because a
+                // 413/500'd connection is never reused for another request -
+                // see the matching comment there. Resetting it here, as soon
+                // as handle() runs the deferred rejection, is what makes a
+                // FileBodySink unlink its file promptly instead of only once
+                // the connection is later torn down.
+                req_.body_sink.reset();
+                res = response(body_error_status_);
                 // response::operator=(&&) does not copy skip_body; set it explicitly
-                // so a HEAD request never gets a body, even on 413.
+                // so a HEAD request never gets a body, even on 413/500.
                 res.skip_body = (req_.method == HTTPMethod::Head);
                 res.set_header("Connection", "close");
                 res.end();
@@ -379,7 +405,7 @@ namespace crow
                 while (is.gcount() > 0)
                 {
                     buffers[0] = asio::buffer(buf, is.gcount());
-                    error_code ec = do_write_sync(buffers);
+                    error_code ec = do_write_sync(buffers, /*clear_parser=*/false);
                     if (ec) {
                         CROW_LOG_ERROR << ec << " - buffer write error happened while sending content of file "
                                        << res.file_info.path << ". Writing stopped premature.";
@@ -388,7 +414,10 @@ namespace crow
                     is.read(buf, sizeof(buf));
                 }
             }
-            if (close_connection_)
+            // A body-error response leaves the read side open for do_read()'s
+            // linger_close() to drain instead of closing here, so a peer still
+            // mid-upload isn't RST'd before it reads the response.
+            if (close_connection_ && !body_error_status_)
             {
                 adaptor_.shutdown_readwrite();
                 adaptor_.close();
@@ -398,7 +427,10 @@ namespace crow
             res.end();
             res.clear();
             buffers_.clear();
-            parser_.clear();
+            if (!body_error_status_)
+            {
+                parser_.clear();
+            }
         }
 
         void do_write_general()
@@ -436,7 +468,7 @@ namespace crow
                     {
                         size_t to_transfer = CROW_MIN(16384UL, length - transferred);
                         buffers[0] = asio::const_buffer(data + transferred, to_transfer);
-                        ec = do_write_sync(buffers);
+                        ec = do_write_sync(buffers, /*clear_parser=*/false);
                         if (ec) {
                             CROW_LOG_ERROR << ec << " - " << transferred << " - buffer write error happened while sending response. Writing stopped premature.";
                             break;
@@ -444,10 +476,10 @@ namespace crow
                         transferred += to_transfer;
                     }
                 }
-                // A 413 response leaves the read side open for do_read()'s
+                // A 413/500 response leaves the read side open for do_read()'s
                 // linger_close() to drain instead of closing here, so a peer
                 // still mid-upload isn't RST'd before it reads the response.
-                if (close_connection_ && !payload_too_large_)
+                if (close_connection_ && !body_error_status_)
                 {
                     adaptor_.shutdown_readwrite();
                     adaptor_.close();
@@ -457,7 +489,10 @@ namespace crow
                 res.end();
                 res.clear();
                 buffers_.clear();
-                parser_.clear();
+                if (!body_error_status_)
+                {
+                    parser_.clear();
+                }
             }
         }
 
@@ -471,7 +506,7 @@ namespace crow
                   if (!ec)
                   {
                       bool ret = self->parser_.feed(self->buffer_.data(), bytes_transferred);
-                      self->payload_too_large_ = self->parser_.payload_too_large();
+                      self->body_error_status_ = self->parser_.body_error_status();
                       if (ret && self->adaptor_.is_open())
                       {
                           error_while_reading = false;
@@ -483,13 +518,14 @@ namespace crow
                       self->cancel_deadline_timer();
                       self->parser_.done();
                       CROW_LOG_DEBUG << self << " from read(1) with description: \"" << http_errno_description(static_cast<http_errno>(self->parser_.http_errno)) << '\"';
-                      if (self->payload_too_large_)
+                      if (self->body_error_status_)
                       {
                           // Only now that http_parser_execute() has returned do we
-                          // write the rejection response - never from inside the
-                          // on_body/on_headers_complete callback that detected the
-                          // overflow, so the write can't block an io thread while
-                          // the parser is mid-callback.
+                          // write the rejection response (413, or a sink
+                          // write/finish failure's 500) - never from inside the
+                          // on_body/on_headers_complete callback that detected it,
+                          // so the write can't block an io thread while the parser
+                          // is mid-callback.
                           self->handle();
                           // The rejection response is now written; shut down the
                           // write side and drain whatever the client still sends
@@ -564,7 +600,12 @@ namespace crow
               });
         }
 
-        inline error_code do_write_sync(std::vector<asio::const_buffer>& buffers)
+        /// `clear_parser` must stay false for every call but the last one writing
+        /// a single response, static file, or streamed body: clearing resets
+        /// `req` (dropping the connection's `body_sink` reference, e.g. deleting
+        /// a `FileBodySink`'s file) and must not happen until that whole response
+        /// has been written, not after its first chunk.
+        inline error_code do_write_sync(std::vector<asio::const_buffer>& buffers, bool clear_parser = true)
         {
             error_code ec;
             asio::write(adaptor_.socket(), buffers, ec);
@@ -590,8 +631,11 @@ namespace crow
                 // request on the same keep-alive connection.
                 this->continue_requested = false;
             }
-            else
+            else if (clear_parser && !this->body_error_status_)
             {
+                // A body-error response is the last thing this connection
+                // sends; there is no keep-alive state left to reset, and the
+                // parser still owns the request (including its body sink).
                 this->res.clear();
                 this->parser_.clear();
             }
@@ -647,7 +691,7 @@ namespace crow
         bool need_to_call_after_handlers_{};
         bool need_to_start_read_after_complete_{};
         bool add_keep_alive_{};
-        bool payload_too_large_{false};
+        int body_error_status_{0};
 
         std::tuple<Middlewares...>* middlewares_;
         detail::context<Middlewares...> ctx_;

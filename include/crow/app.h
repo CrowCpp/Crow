@@ -562,6 +562,16 @@ namespace crow
             return res_stream_threshold_;
         }
 
+        /// \brief Create a body sink for the matched route, or nullptr for in-memory `req.body`.
+        std::unique_ptr<BodySink> make_body_sink(const routing_handle_result& found, const request& req) const
+        {
+            return router_.make_body_sink(found, req);
+        }
+
+        bool uses_body_sink(const routing_handle_result& found) const
+        {
+            return router_.uses_body_sink(found);
+        }
 
         self_t& register_blueprint(Blueprint& blueprint)
         {
