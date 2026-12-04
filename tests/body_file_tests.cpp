@@ -104,37 +104,52 @@ namespace
         bool finish() override { return true; }
     };
 
-    struct FailingWriteSink : BodySink
+    enum class SinkAction
     {
-        bool write(const char*, std::size_t) override { return false; }
-        bool finish() override { return true; }
+        Succeed,
+        Fail,
+        ThrowStd,
+        // Throws something that is not a std::exception, to exercise the
+        // sink's catch(...) boundary rather than a catch(std::exception&).
+        ThrowNonStd
     };
 
-    struct FailingFinishSink : BodySink
+    // The sink failure tests differ only in which call fails and how, so one
+    // scripted sink replaces a class per combination.
+    struct ScriptedSink : BodySink
     {
-        bool write(const char*, std::size_t) override { return true; }
-        bool finish() override { return false; }
+        SinkAction write_action = SinkAction::Succeed;
+        SinkAction finish_action = SinkAction::Succeed;
+        const char* exception_text = "sink operation blew up";
+
+        static bool run(SinkAction action, const char* text)
+        {
+            switch (action)
+            {
+                case SinkAction::Succeed: return true;
+                case SinkAction::Fail: return false;
+                case SinkAction::ThrowStd: throw std::runtime_error(text);
+                case SinkAction::ThrowNonStd: throw 42;
+            }
+            return true;
+        }
+
+        bool write(const char*, std::size_t) override { return run(write_action, exception_text); }
+        bool finish() override { return run(finish_action, exception_text); }
     };
 
-    struct ThrowingWriteSink : BodySink
+    BodySinkFactory scripted_sink(SinkAction write_action,
+                                  SinkAction finish_action,
+                                  const char* exception_text = "sink operation blew up")
     {
-        bool write(const char*, std::size_t) override { throw std::runtime_error("write blew up"); }
-        bool finish() override { return true; }
-    };
-
-    struct ThrowingFinishSink : BodySink
-    {
-        bool write(const char*, std::size_t) override { return true; }
-        bool finish() override { throw std::runtime_error("finish blew up"); }
-    };
-
-    // Throws something that is not a std::exception, to exercise the sink's
-    // catch(...) boundary rather than a catch(std::exception&).
-    struct NonStdThrowingWriteSink : BodySink
-    {
-        bool write(const char*, std::size_t) override { throw 42; }
-        bool finish() override { return true; }
-    };
+        return [=](const request&) {
+            auto sink = std::make_unique<ScriptedSink>();
+            sink->write_action = write_action;
+            sink->finish_action = finish_action;
+            sink->exception_text = exception_text;
+            return sink;
+        };
+    }
 
     class LogCapture : public crow::ILogHandler
     {
@@ -863,9 +878,7 @@ TEST_CASE("request_body_sink write failure is 500", "[http][body_file]")
 
     CROW_ROUTE(app, "/sink")
       .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<FailingWriteSink>();
-      })([&handler_ran](const request&) {
+      .body_sink(scripted_sink(SinkAction::Fail, SinkAction::Succeed))([&handler_ran](const request&) {
           handler_ran = true;
           return "ran";
       });
@@ -892,7 +905,7 @@ TEST_CASE("request_body_sink write failure lets a large in-flight upload finish 
 {
     // Regression test: a client that writes its whole body before reading
     // must not see its write fail (e.g. with a broken pipe), even though the
-    // sink itself rejects the upload (FailingWriteSink::write() returns
+    // sink itself rejects the upload (ScriptedSink::write() returns
     // false, well within the max_body_size cap - this is not an over-limit
     // body). The server must linger and keep draining the socket instead of
     // closing on unread bytes, which can RST a peer that is still mid-upload
@@ -911,9 +924,7 @@ TEST_CASE("request_body_sink write failure lets a large in-flight upload finish 
 
     CROW_ROUTE(app, "/sink")
       .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<FailingWriteSink>();
-      })([&handler_ran](const request&) {
+      .body_sink(scripted_sink(SinkAction::Fail, SinkAction::Succeed))([&handler_ran](const request&) {
           handler_ran = true;
           return "ran";
       });
@@ -940,99 +951,28 @@ TEST_CASE("request_body_sink write failure lets a large in-flight upload finish 
     app.stop();
 }
 
-TEST_CASE("request_body_sink finish failure is 500", "[http][body_file]")
+TEST_CASE("request_body_sink finish failure sends one 500 and closes the connection", "[http][body_file]")
 {
-    std::atomic<bool> handler_ran{false};
-    SimpleApp app;
-    app.max_body_size(1024 * 1024);
-
-    CROW_ROUTE(app, "/sink")
-      .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<FailingFinishSink>();
-      })([&handler_ran](const request&) {
-          handler_ran = true;
-          return "ran";
-      });
-
-    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
-    REQUIRE(app.wait_for_server_start() == std::cv_status::no_timeout);
-
-    TestClient client(app.port());
-    client.send(
-      "POST /sink HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Length: 4\r\n"
-      "\r\n"
-      "fail");
-    const auto response = client.receive();
-    CHECK(response.find("HTTP/1.1 500") != std::string::npos);
-    CHECK(response.find("Connection: close") != std::string::npos);
-    CHECK_FALSE(handler_ran.load());
-
-    app.stop();
-}
-
-TEST_CASE("request_body_sink finish failure sends exactly one response", "[http][body_file]")
-{
-// Regression test: on_message_complete()'s finish() failure marks the
-    // request via mark_body_error() (body_error_status_), which makes
-    // parser_.feed() fail and routes to do_read()'s body-error branch to
-    // call handle() exactly once for the 500 - the normal on-success call
-    // to handle() (parser.h) must not also run, or two status lines would
-    // land on one connection.
-    SimpleApp app;
-    app.max_body_size(1024 * 1024);
-
-    CROW_ROUTE(app, "/sink")
-      .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<FailingFinishSink>();
-      })([](const request&) {
-          return "ran";
-      });
-
-    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
-    REQUIRE(app.wait_for_server_start() == std::cv_status::no_timeout);
-
-    TestClient client(app.port());
-    client.send(
-      "POST /sink HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Length: 4\r\n"
-      "\r\n"
-      "fail");
-    const auto response = client.receive();
-    CHECK(response.find("HTTP/1.1 500") != std::string::npos);
-
-    // 5s, matching the CI-flake margin used elsewhere in this suite: this is
-    // a negative check (no second response should arrive), so too short a
-    // budget risks silently missing a delayed duplicate write rather than
-    // flaking the test - widen it so the check is actually meaningful.
-    const auto leftover = client.read_leftover(std::chrono::seconds(5));
-    CHECK(leftover.empty());
-
-    app.stop();
-}
-
-TEST_CASE("request_body_sink finish failure closes the connection", "[http][body_file]")
-{
-    // Regression test: on_message_complete()'s finish()-failure 500 completes
-    // the whole request in a single read (the body arrives exactly at the end
-    // of the buffer, so parser_.feed() returns true). do_read()'s completion
-    // handler used to take the plain "else if (close_connection_)" branch for
-    // that case - which neither closed the socket nor started the deadline
+    // Regression test: on_message_complete()'s finish() failure marks the
+    // request via body_error_status_, which makes parser_.feed() fail and
+    // routes to do_read()'s body-error branch to call handle() exactly once
+    // for the 500 - the normal on-success call to handle() (parser.h) must
+    // not also run, or two status lines would land on one connection.
+    // do_read()'s completion handler used to take the plain "else if
+    // (close_connection_)" branch for a finish failure completing in a
+    // single read - which neither closed the socket nor started the deadline
     // timer, relying on the Connection object happening to be destroyed once
-    // nothing else referenced it. Pin the observable behavior instead: the
-    // connection must actually be gone shortly after the response is read.
+    // nothing else referenced it. Pin all observable behavior in one server
+    // and one request: the 500, the handler never running, no second
+    // response, and the connection actually going away.
     SimpleApp app;
     app.max_body_size(1024 * 1024);
+    std::atomic<bool> handler_ran{false};
 
     CROW_ROUTE(app, "/sink")
       .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<FailingFinishSink>();
-      })([](const request&) {
+      .body_sink(scripted_sink(SinkAction::Succeed, SinkAction::Fail))([&handler_ran](const request&) {
+          handler_ran = true;
           return "ran";
       });
 
@@ -1047,7 +987,17 @@ TEST_CASE("request_body_sink finish failure closes the connection", "[http][body
       "Content-Length: 4\r\n"
       "\r\n"
       "fail");
-    CHECK(status_of(client.receive()) == 500);
+    const auto response = client.receive();
+    CHECK(status_of(response) == 500);
+    CHECK(response.find("Connection: close") != std::string::npos);
+    CHECK_FALSE(handler_ran.load());
+
+    // 5s, matching the CI-flake margin used elsewhere in this suite: this is
+    // a negative check (no second response should arrive), so too short a
+    // budget risks silently missing a delayed duplicate write rather than
+    // flaking the test - widen it so the check is actually meaningful.
+    const auto leftover = client.read_leftover(std::chrono::seconds(5));
+    CHECK(leftover.empty());
 
     // 7s: the client never sends EOF here (it stays open through this poll),
     // so the connection can only close via linger_close()'s deadline timer -
@@ -1077,27 +1027,21 @@ TEST_CASE("request_body_sink a throwing write() or finish() is 500", "[http][bod
 
     CROW_ROUTE(app, "/throw-write")
       .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<ThrowingWriteSink>();
-      })([&handler_ran](const request&) {
+      .body_sink(scripted_sink(SinkAction::ThrowStd, SinkAction::Succeed, "write blew up"))([&handler_ran](const request&) {
           handler_ran = true;
           return "ran";
       });
 
     CROW_ROUTE(app, "/throw-finish")
       .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<ThrowingFinishSink>();
-      })([&handler_ran](const request&) {
+      .body_sink(scripted_sink(SinkAction::Succeed, SinkAction::ThrowStd, "finish blew up"))([&handler_ran](const request&) {
           handler_ran = true;
           return "ran";
       });
 
     CROW_ROUTE(app, "/throw-write-nonstd")
       .methods("POST"_method)
-      .body_sink([](const request&) {
-          return std::make_unique<NonStdThrowingWriteSink>();
-      })([&handler_ran](const request&) {
+      .body_sink(scripted_sink(SinkAction::ThrowNonStd, SinkAction::Succeed))([&handler_ran](const request&) {
           handler_ran = true;
           return "ran";
       });
@@ -1367,6 +1311,146 @@ TEST_CASE("request_body_file concurrent uploads get distinct paths", "[http][bod
     CHECK(read_all(path_b) == "BBBBbbbb");
     std::filesystem::remove(path_a);
     std::filesystem::remove(path_b);
+
+    app.stop();
+}
+
+TEST_CASE("request_body_file works on a Blueprint route", "[http][body_file]")
+{
+    TempDir dir;
+    SimpleApp app;
+    app.max_body_size(1024 * 1024);
+
+    Blueprint bp("files");
+    CROW_BP_ROUTE(bp, "/upload")
+      .methods("POST"_method)
+      .body_sink(FileBodySink::factory(dir.path.string()))([](const request& req) {
+          auto* file = FileBodySink::from(req);
+          if (!file)
+              return std::string("nobody:") + req.body;
+          return std::string("file:") + read_all(file->path());
+      });
+    app.register_blueprint(bp);
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    REQUIRE(app.wait_for_server_start() == std::cv_status::no_timeout);
+
+    TestClient client(app.port());
+    client.send(
+      "POST /files/upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 5\r\n"
+      "\r\n"
+      "hello");
+    const auto response = client.receive();
+    REQUIRE(response.find("HTTP/1.1 200") != std::string::npos);
+    CHECK(http_body(response) == "file:hello");
+
+    // The request owns the sink, so the file must be gone once the response
+    // is complete and the parser has been cleared for the next request.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool empty = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        empty = no_crow_body_files(dir.path);
+        if (empty)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(empty);
+
+    app.stop();
+}
+
+TEST_CASE("request_body_file without Host is 400 and leaves no file", "[http][body_file]")
+{
+    // The sink factory runs at headers-complete, before handle() rejects an
+    // HTTP/1.1 request without Host, so the file is opened and must be
+    // removed again when the request is disposed of after the 400.
+    TempDir dir;
+    auto factory = FileBodySink::factory(dir.path.string());
+    std::atomic<bool> factory_ran{false};
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(1024 * 1024);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)
+      .body_sink([factory, &factory_ran](const request& req) {
+          factory_ran = true;
+          return factory(req);
+      })([&handler_ran](const request&) {
+          handler_ran = true;
+          return "ran";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    REQUIRE(app.wait_for_server_start() == std::cv_status::no_timeout);
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Content-Length: 4\r\n"
+      "\r\n"
+      "fail");
+    const auto response = client.receive();
+    CHECK(status_of(response) == 400);
+    CHECK(factory_ran.load());
+    CHECK_FALSE(handler_ran.load());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool empty = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        empty = no_crow_body_files(dir.path);
+        if (empty)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(empty);
+
+    app.stop();
+}
+
+TEST_CASE("request_body_file HEAD does not open a sink", "[http][body_file]")
+{
+    // HEAD falls back to the GET rule, but a request without a body must not
+    // create the file the factory would open for GET.
+    TempDir dir;
+    auto factory = FileBodySink::factory(dir.path.string());
+    std::atomic<bool> factory_ran{false};
+    std::atomic<bool> handler_ran{false};
+    std::atomic<bool> sink_was_null{false};
+    SimpleApp app;
+    app.max_body_size(1024 * 1024);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("GET"_method)
+      .body_sink([factory, &factory_ran](const request& req) {
+          factory_ran = true;
+          return factory(req);
+      })([&](const request& req) {
+          handler_ran = true;
+          sink_was_null = (req.body_sink == nullptr);
+          return "body";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    REQUIRE(app.wait_for_server_start() == std::cv_status::no_timeout);
+
+    TestClient client(app.port());
+    client.send(
+      "HEAD /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "\r\n");
+    const auto response = client.receive_headers();
+    CHECK(status_of(response) == 200);
+    CHECK(response.find("Content-Length: 4") != std::string::npos);
+    CHECK(http_body(response).empty());
+    CHECK_FALSE(factory_ran.load());
+    CHECK(handler_ran.load());
+    CHECK(sink_was_null.load());
+    CHECK(no_crow_body_files(dir.path));
 
     app.stop();
 }
