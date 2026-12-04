@@ -23,7 +23,8 @@ Crow is a C++ framework for creating HTTP or Websocket web services. It uses rou
  - Middleware support for extensions.
  - HTTP/1.1 and Websocket support.
  - Multi-part request and response support.
- - Uses modern C++ (11/14)
+ - Request body size limit (`max_body_size`) and optional body-to-file / body-sink uploads.
+ - Uses modern C++ (the build requires C++17 for the whole library; the opt-in `FileBodySink` body-to-file uploads are what actually need `std::filesystem`).
 
 ### Still in development
  - [Async support](https://github.com/CrowCpp/Crow/issues/258)
