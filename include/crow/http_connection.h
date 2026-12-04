@@ -544,14 +544,12 @@ namespace crow
               asio::buffer(buffer_),
               [self](const error_code& ec, std::size_t bytes_transferred) {
                   // A peer that finishes uploading and shuts down its send
-                  // side (FIN) makes async_read_some() complete with
-                  // bytes_transferred == 0 and ec cleared, not with an error
-                  // - asio only reports EOF this way for the raw, single-shot
-                  // async_read_some (unlike the composed asio::async_read).
-                  // Without the bytes_transferred check, that 0-byte
-                  // completion would re-enter do_linger_read() and spin on
-                  // further 0-byte completions until the deadline timer
-                  // fires, busy-looping one io thread for up to 5 s.
+                  // side (FIN) is normally reported as asio::error::eof with
+                  // bytes_transferred == 0. Keep the bytes_transferred check
+                  // as well: a zero-byte completion without an error would
+                  // otherwise re-enter do_linger_read() and spin on further
+                  // zero-byte completions until the deadline timer fires,
+                  // busy-looping one io thread for up to 5 s.
                   if (!ec && bytes_transferred > 0 && self->adaptor_.is_open())
                   {
                       self->do_linger_read();
