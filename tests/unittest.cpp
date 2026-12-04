@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <vector>
 #include <thread>
@@ -157,7 +158,7 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
     struct Handler
     {
         void handle_url() {}
-        void handle_header() {}
+        int handle_header() { return 0; }
         void handle() {}
     };
 
@@ -186,6 +187,38 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
         CHECK((q != nullptr && std::string(q) == "secret"));
     }
 } // QueryStringKeptOutOfUrlAcrossReads
+
+TEST_CASE("HTTPParser tracks an oversized body without handler hooks")
+{
+    // The payload-too-large state belongs to the parser, so a Handler only
+    // needs to implement handle_url()/handle_header()/handle().
+    struct Handler
+    {
+        void handle_url() {}
+        int handle_header() { return 0; }
+        void handle() {}
+    };
+
+    Handler h;
+    HTTPParser<Handler> parser(&h);
+    parser.set_max_body_size(4);
+
+    const std::string fitting =
+      "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd";
+    CHECK(parser.feed(fitting.data(), static_cast<int>(fitting.size())));
+    CHECK_FALSE(parser.payload_too_large());
+    CHECK(parser.req.body == "abcd");
+
+    parser.clear();
+    CHECK_FALSE(parser.payload_too_large());
+
+    parser.set_max_body_size(4);
+    const std::string oversized =
+      "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabcde";
+    CHECK_FALSE(parser.feed(oversized.data(), static_cast<int>(oversized.size())));
+    CHECK(parser.payload_too_large());
+    CHECK(parser.req.body.empty());
+} // HTTPParser tracks an oversized body without handler hooks
 
 TEST_CASE("ParameterTagging")
 {
@@ -1555,7 +1588,11 @@ TEST_CASE("middleware_session")
         auto istart = std::sregex_token_iterator(res.begin(), res.end(), cookiev_regex, 1);
         auto iend = std::sregex_token_iterator();
 
-        CHECK(istart != iend);
+        // REQUIRE (not CHECK): istart is dereferenced right below, and
+        // dereferencing the end iterator of a std::sregex_token_iterator is
+        // undefined behavior (crashes). CHECK would log a failure and keep
+        // going into that dereference.
+        REQUIRE(istart != iend);
         cookie.append(istart->str());
         cookie.push_back(';');
 
@@ -2216,6 +2253,17 @@ TEST_CASE("multipart_view_empty_boundary")
 
 TEST_CASE("send_file")
 {
+    // CROW_STATIC_FILE's internal path is deliberately relative (its sanitizer
+    // strips a leading '/' to reject Unix absolute paths), so "tests/img/..."
+    // can't be replaced with an absolute path. Instead, chdir into the
+    // CMake-provided repo root for the scope of this test, so the relative
+    // paths below resolve regardless of where `unittest` is invoked from.
+    struct ScopedCwd
+    {
+        std::filesystem::path previous = std::filesystem::current_path();
+        ScopedCwd(const std::filesystem::path& dir) { std::filesystem::current_path(dir); }
+        ~ScopedCwd() { std::filesystem::current_path(previous); }
+    } scoped_cwd(CROW_TEST_REPO_DIR);
 
     struct stat statbuf_cat;
     stat("tests/img/cat.jpg", &statbuf_cat);

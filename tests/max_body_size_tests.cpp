@@ -1,0 +1,1214 @@
+#define CROW_ENABLE_DEBUG
+#define CROW_LOG_LEVEL 0
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "catch2/catch_all.hpp"
+#include "crow.h"
+#include "crow/middlewares/cors.h"
+
+using namespace crow;
+
+#ifdef CROW_USE_BOOST
+namespace asio = boost::asio;
+using asio_error_code = boost::system::error_code;
+#else
+using asio_error_code = asio::error_code;
+#endif
+
+#define LOCALHOST_ADDRESS "127.0.0.1"
+
+#include "http_test_utils.h"
+
+namespace
+{
+    using namespace crow_test_utils;
+
+    // A payload larger than both the client's deliberately small send buffer
+    // (set in TestClient's constructor) and the server's typical receive
+    // window, so a blocking client write can only complete while the server
+    // keeps draining the socket. It is still small enough to drain well
+    // within the server's 5 s linger bound.
+    constexpr std::size_t kDrainSafePayloadSize = 256 * 1024;
+} // namespace
+
+TEST_CASE("max_body_size advertised length", "[http][max_body_size]")
+{
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([&handler_ran](const request& req) {
+          handler_ran = true;
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    auto post = [&](const std::string& target, const std::string& payload,
+                    const std::string& extra = {}) {
+        TestClient client(port);
+        client.send(
+          "POST " + target +
+          " HTTP/1.1\r\n"
+          "Host: localhost\r\n" +
+          extra +
+          "Content-Length: " + std::to_string(payload.size()) +
+          "\r\n"
+          "\r\n" +
+          payload);
+        return client.receive();
+    };
+
+    SECTION("body of exactly max is accepted")
+    {
+        const auto resp = post("/upload", "12345678");
+        CHECK(status_of(resp) == 200);
+        CHECK(resp.find("12345678") != std::string::npos);
+        CHECK(handler_ran);
+    }
+
+    SECTION("Content-Length above the cap is 413 at headers and does not run the handler")
+    {
+        handler_ran = false;
+        const auto resp = post("/upload", "123456789");
+        CHECK(status_of(resp) == 413);
+        CHECK(resp.find("Connection: close") != std::string::npos);
+        CHECK_FALSE(handler_ran);
+    }
+
+    SECTION("Expect 100-continue is not sent for an over-limit body")
+    {
+        handler_ran = false;
+        TestClient client(port);
+        client.send(
+          "POST /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Expect: 100-continue\r\n"
+          "Content-Length: 5000000\r\n"
+          "\r\n");
+        const auto resp = client.receive();
+        CHECK(resp.find("100 Continue") == std::string::npos);
+        CHECK(status_of(resp) == 413);
+        CHECK_FALSE(handler_ran);
+    }
+
+    SECTION("Expect 100-continue is sent for a within-cap body")
+    {
+        // Pins the under-limit case: a regression that stops sending
+        // 100 Continue for a valid body would make an RFC 7231 section 8.2
+        // compliant client withhold the body and hang.
+        handler_ran = false;
+        const auto resp = post("/upload", "hello", "Expect: 100-continue\r\n");
+        CHECK(resp.find("100 Continue") != std::string::npos);
+        CHECK(status_of(resp) == 200);
+        CHECK(resp.find("hello") != std::string::npos);
+        CHECK(handler_ran);
+    }
+
+    SECTION("unmatched URL still applies the app limit")
+    {
+        handler_ran = false;
+        const auto resp = post("/missing", std::string(100, 'x'));
+        CHECK(status_of(resp) == 413);
+        CHECK_FALSE(handler_ran);
+    }
+
+    SECTION("wrong method still applies the app limit")
+    {
+        handler_ran = false;
+        TestClient client(port);
+        client.send(
+          "PUT /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 100\r\n"
+          "\r\n" +
+          std::string(100, 'x'));
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 413);
+        CHECK_FALSE(handler_ran);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size slash redirect", "[http][max_body_size]")
+{
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/probe/")
+      .methods("POST"_method)([&handler_ran] {
+          handler_ran = true;
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /probe HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 100\r\n"
+      "\r\n" +
+      std::string(100, 'x'));
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK_FALSE(handler_ran);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size chunked accumulate", "[http][max_body_size]")
+{
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([&handler_ran](const request&) {
+          handler_ran = true;
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "\r\n"
+      "5\r\nhello\r\n"
+      "5\r\nworld\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK_FALSE(handler_ran);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size chunked single oversized chunk rejects", "[http][max_body_size]")
+{
+    // Regression test for the `length > max_body_size_` branch of on_body:
+    // a single chunk that already exceeds the cap on its own, as opposed to
+    // "max_body_size chunked accumulate" above where no individual chunk
+    // exceeds the limit but the cumulative total does.
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([&handler_ran](const request&) {
+          handler_ran = true;
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "\r\n"
+      "a\r\nhelloworld\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK_FALSE(handler_ran);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size chunked accumulate under limit succeeds", "[http][max_body_size]")
+{
+    SimpleApp app;
+    app.max_body_size(10);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "\r\n"
+      "5\r\nhello\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 200);
+    CHECK(resp.find("hello") != std::string::npos);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size chunked body honors Expect: 100-continue", "[http][max_body_size]")
+{
+    // handle_header() decides whether to send "100 Continue" from
+    // Content-Length before any body bytes are read, but a chunked request
+    // has no Content-Length at all - only the "advertised length" test
+    // above pins 100-continue, and only for a Content-Length body. Pin the
+    // chunked case explicitly: the cap is enforced per-chunk via
+    // body_bytes_ instead, and 100-continue must still be sent for it.
+    SimpleApp app;
+    app.max_body_size(10);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "Expect: 100-continue\r\n"
+      "\r\n"
+      "5\r\nhello\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(resp.find("100 Continue") != std::string::npos);
+    CHECK(status_of(resp) == 200);
+    CHECK(resp.find("hello") != std::string::npos);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size chunked body over the cap still gets Expect: 100-continue before the 413", "[http][max_body_size]")
+{
+    // Regression coverage: a chunked request has no Content-Length, so
+    // handle_header() can't know yet whether the body will exceed the cap -
+    // the rejection is deferred to on_body() once the cumulative/per-chunk
+    // total overflows. That means the interim "100 Continue" is written
+    // unconditionally for chunked requests (see the test above), even ones
+    // that turn out to be over the cap. An RFC 7231-compliant client with
+    // Expect: 100-continue waits for that interim response before sending
+    // its body; if a regression ever suppressed 100-continue for chunked
+    // requests (e.g. by mistakenly wiring it to the same early check
+    // Content-Length bodies use), such a client would wait forever for the
+    // 100 Continue that never arrives, hang, and never receive its 413.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "Expect: 100-continue\r\n"
+      "\r\n"
+      "a\r\nhelloworld\r\n"
+      "0\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(resp.find("100 Continue") != std::string::npos);
+    CHECK(status_of(resp) == 413);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size per-route override", "[http][max_body_size]")
+{
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/small")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+    CROW_ROUTE(app, "/large")
+      .methods("POST"_method)
+      .max_body_size(32)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const std::string payload(16, 'A');
+    {
+        TestClient client(port);
+        client.send(
+          "POST /small HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+    {
+        TestClient client(port);
+        client.send(
+          "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 200);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size per-route override exact-cap boundary", "[http][max_body_size]")
+{
+    // Regression test: an off-by-one in the per-route comparison (`>=` vs
+    // `>` against the override) would ship undetected without a test
+    // exactly at the boundary - the existing per-route test above only uses
+    // a payload well under the override.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/large")
+      .methods("POST"_method)
+      .max_body_size(32)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    {
+        const std::string payload(32, 'A');
+        TestClient client(port);
+        client.send(
+          "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 200);
+    }
+    {
+        const std::string payload(33, 'A');
+        TestClient client(port);
+        client.send(
+          "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size per-route override on the first registered route", "[http][max_body_size]")
+{
+    // Regression test: rule_index 0 and 1 are reserved for "not found" and
+    // RULE_SPECIAL_REDIRECT_SLASH (see RULE_SPECIAL_COUNT in routing.h). The
+    // very first real route registered for a method must still get its own
+    // override rather than being mistaken for one of those special indices.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/first")
+      .methods("POST"_method)
+      .max_body_size(32)([](const request& req) {
+          return req.body;
+      });
+    CROW_ROUTE(app, "/second")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const std::string payload(16, 'A');
+    {
+        TestClient client(port);
+        client.send(
+          "POST /first HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 200);
+    }
+    {
+        TestClient client(port);
+        client.send(
+          "POST /second HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n" + payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size zero limit", "[http][max_body_size]")
+{
+    SimpleApp app;
+    app.max_body_size(0);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return std::to_string(req.body.size());
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    SECTION("empty body is accepted")
+    {
+        TestClient client(port);
+        client.send(
+          "POST /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 0\r\n"
+          "\r\n");
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 200);
+        // Not resp.find("0"): "0" already occurs in the "HTTP/1.1 200 OK"
+        // status line, so that check stays green even if the echoed body is
+        // dropped entirely. Pin the actual body instead.
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.substr(header_end + 4) == "0");
+    }
+
+    SECTION("any non-empty body is 413")
+    {
+        TestClient client(port);
+        client.send(
+          "POST /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 1\r\n"
+          "\r\n"
+          "x");
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 413);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size default unlimited", "[http][max_body_size]")
+{
+    SimpleApp app;
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return std::to_string(req.body.size());
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    const std::string payload(64 * 1024, 'B');
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+      std::to_string(payload.size()) + "\r\n\r\n" + payload);
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 200);
+    CHECK(resp.find("65536") != std::string::npos);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size 413 runs after-handlers", "[http][max_body_size]")
+{
+    App<CORSHandler> app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Origin: https://example.test\r\n"
+      "Content-Length: 100\r\n"
+      "\r\n" +
+      std::string(100, 'x'));
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK(resp.find("Access-Control-Allow-Origin: *") != std::string::npos);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size 413 skips before-handlers", "[http][max_body_size]")
+{
+    struct ProbeMiddleware
+    {
+        std::atomic<bool> before{false};
+        std::atomic<bool> after{false};
+
+        struct context
+        {};
+
+        void before_handle(request& /*req*/, response& /*res*/, context& /*ctx*/)
+        {
+            before = true;
+        }
+
+        void after_handle(request& /*req*/, response& /*res*/, context& /*ctx*/)
+        {
+            after = true;
+        }
+    };
+
+    App<ProbeMiddleware> app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 100\r\n"
+      "\r\n" +
+      std::string(100, 'x'));
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+
+    auto& probe = app.get_middleware<ProbeMiddleware>();
+    CHECK_FALSE(probe.before.load());
+    CHECK(probe.after.load());
+
+    probe.before = false;
+    probe.after = false;
+    TestClient ok_client(app.port());
+    ok_client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 4\r\n"
+      "\r\n"
+      "abcd");
+    CHECK(status_of(ok_client.receive()) == 200);
+    CHECK(probe.before.load());
+    CHECK(probe.after.load());
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size over-limit upload can still be written and the 413 read back", "[http][max_body_size]")
+{
+    // Regression test: a client that writes its whole over-limit body before
+    // reading must not see its write fail (e.g. with ECONNRESET). The server
+    // must linger and keep draining the socket instead of closing on unread
+    // bytes, which can RST a peer that is still mid-upload and lose the
+    // response it already sent. A small payload cannot reproduce this: it
+    // needs to be big enough that the blocking write below has to wait on
+    // the server to keep reading, rather than completing into socket buffers
+    // before the server has even reacted - see kDrainSafePayloadSize.
+    SimpleApp app;
+    app.max_body_size(1024);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const std::string payload(kDrainSafePayloadSize, 'x');
+    TestClient client(port);
+    const std::string request =
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: " +
+      std::to_string(payload.size()) +
+      "\r\n"
+      "\r\n" +
+      payload;
+
+    REQUIRE_NOTHROW(client.send(request));
+    CHECK(status_of(client.receive()) == 413);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size 413 lingers instead of closing even with a small stream_threshold", "[http][max_body_size]")
+{
+    // Pins the interaction between complete_request()'s two response-writing
+    // paths, chosen by stream_threshold(), and the linger drain: the streamed
+    // branch in do_write_general() must not shut the socket down when
+    // close_connection_ is set, because a 413 still needs do_read()'s
+    // linger_close() to drain the unread body. The default 1 MiB threshold
+    // never routes a small 413 body through the streamed path, so the test
+    // sets stream_threshold(1) to exercise it.
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+    app.stream_threshold(1); // force even the tiny 413 body through the streamed path
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([&handler_ran](const request& req) {
+          handler_ran = true;
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+    // Headers only, declaring a body well over the cap that the client sends next.
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: " +
+      std::to_string(kDrainSafePayloadSize) +
+      "\r\n"
+      "\r\n");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 413);
+    CHECK_FALSE(handler_ran);
+
+    // The client can still write its whole declared body without the write
+    // failing (broken pipe / connection reset), because the server drains
+    // instead of closing on unread bytes. Sized via kDrainSafePayloadSize so
+    // the write can't fit entirely into the kernel send buffer regardless of
+    // whether the server is actually draining it.
+    const std::string payload(kDrainSafePayloadSize, 'x');
+    REQUIRE_NOTHROW(client.send(payload));
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size linger-drain releases a client that stalls mid-body", "[http][max_body_size]")
+{
+    // Regression test for the deadline-bounded side of linger_close(), not
+    // the peer-closes side already covered by the "does not leak the
+    // connection" test below: a client that receives the 413 and then goes
+    // silent (no more data, doesn't close) must still be released once
+    // start_deadline()'s timer fires, not left open indefinitely. Uses
+    // app.timeout(1) so the test doesn't have to wait out the 5s default.
+    SimpleApp app;
+    app.max_body_size(8);
+    app.timeout(1);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const int baseline = crow::connectionCount;
+    TestClient client(port);
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 100\r\n"
+      "\r\n"
+      "0123456789"); // partial body, well under the declared 100 bytes
+    CHECK(status_of(client.receive()) == 413);
+
+    // Deliberately silent from here: no more data, socket left open. Only
+    // the deadline timer (not a peer close/EOF) should end the drain.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (crow::connectionCount > baseline && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(crow::connectionCount == baseline);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size small over-limit response does not leak the connection", "[http][max_body_size]")
+{
+    // Regression test: a 413 for a body small enough to use the sync write
+    // path (not the streamed/large-body path) must still result in the
+    // connection being closed promptly once the client goes away, rather
+    // than being left open waiting for a read that will never complete.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    const int baseline = crow::connectionCount;
+    {
+        TestClient client(port);
+        client.send(
+          "POST /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 18\r\n"
+          "\r\n"
+          "012345678901234567");
+        CHECK(status_of(client.receive()) == 413);
+    } // client socket closes here
+
+    // Must exceed the server's 5 s linger-drain bound with margin, or a
+    // slow/loaded CI run can time out this poll before the drain-then-close
+    // completes. Use the same 8 s deadline as TestClient::receive() (5 s
+    // bound + 3 s margin) above rather than a smaller ad hoc value.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (crow::connectionCount > baseline && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(crow::connectionCount == baseline);
+
+    app.stop();
+}
+
+TEST_CASE("unmatched HEAD/OPTIONS bypass catchall and app before-handlers", "[http][max_body_size]")
+{
+    // An unmatched HEAD or OPTIONS is answered with 404 in handle_initial()
+    // as soon as the URL is parsed, so the body is not read,
+    // CROW_CATCHALL_ROUTE does not run, and app-wide before-handlers do not
+    // run. Only the global after-handlers run for the early-completed
+    // request.
+    struct ProbeMiddleware
+    {
+        std::atomic<bool> before{false};
+        std::atomic<bool> after{false};
+
+        struct context
+        {};
+
+        void before_handle(request& /*req*/, response& /*res*/, context& /*ctx*/)
+        {
+            before = true;
+        }
+
+        void after_handle(request& /*req*/, response& /*res*/, context& /*ctx*/)
+        {
+            after = true;
+        }
+    };
+
+    std::atomic<bool> catchall_ran{false};
+
+    App<ProbeMiddleware> app;
+    app.max_body_size(8);
+
+    CROW_CATCHALL_ROUTE(app)([&catchall_ran](const request&, response& res) {
+        catchall_ran = true;
+        res.code = 200;
+    });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    {
+        TestClient client(port);
+        client.send(
+          "HEAD /missing HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 0\r\n"
+          "\r\n");
+        CHECK(status_of(client.receive()) == 404);
+        CHECK_FALSE(catchall_ran.load());
+    }
+    {
+        TestClient client(port);
+        client.send(
+          "OPTIONS /missing HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 0\r\n"
+          "\r\n");
+        CHECK(status_of(client.receive()) == 404);
+        CHECK_FALSE(catchall_ran.load());
+    }
+
+    auto& probe = app.get_middleware<ProbeMiddleware>();
+    CHECK_FALSE(probe.before.load());
+    CHECK(probe.after.load());
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size app-level cap re-applies on a 2nd keep-alive request", "[http][max_body_size]")
+{
+    // Regression test: the cap is applied via parser_.set_max_body_size()
+    // in handle_header(), called fresh per request - reusing one socket for
+    // two full requests pins that the 2nd request doesn't inherit an
+    // unlimited (or otherwise stale) cap left over from parser_.clear()/
+    // reset() after the 1st.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+
+    client.send(
+      "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello");
+    const auto first = client.receive();
+    CHECK(status_of(first) == 200);
+    CHECK(first.find("hello") != std::string::npos);
+
+    const std::string payload(9, 'A');
+    client.send(
+      "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n" + payload);
+    CHECK(status_of(client.receive()) == 413);
+
+    app.stop();
+}
+
+TEST_CASE("a handler calling res.clear() keeps a HEAD response bodyless", "[http][max_body_size]")
+{
+    // response::clear() must leave skip_body and manual_length_header alone:
+    // both describe the request (a HEAD response must not carry a body)
+    // rather than the response payload, so clearing a response inside a
+    // handler must not turn the HEAD response into one with a body.
+    SimpleApp app;
+
+    CROW_ROUTE(app, "/clear")
+      .methods("GET"_method)([](const request&, response& res) {
+          res.clear();
+          res.write("x");
+          res.end();
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+
+    client.send(
+      "HEAD /clear HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "\r\n");
+    const auto head_resp = client.receive_headers();
+    CHECK(status_of(head_resp) == 200);
+    CHECK(head_resp.find("Content-Length: 1") != std::string::npos);
+    {
+        const auto header_end = head_resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(head_resp.size() == header_end + 4); // no body on a HEAD response
+    }
+
+    client.send(
+      "GET /clear HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "\r\n");
+    const auto get_resp = client.receive();
+    CHECK(status_of(get_resp) == 200);
+    CHECK(get_resp.find("Content-Length: 1") != std::string::npos);
+    {
+        const auto header_end = get_resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(get_resp.substr(header_end + 4) == "x");
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size applies to a matched-route HEAD/OPTIONS request", "[http][max_body_size]")
+{
+    // Like the unmatched case above, a HEAD/OPTIONS request that matches a
+    // route reaches the max_body_size check in handle_header(). A HEAD 413
+    // must still carry no body (skip_body set explicitly in the 413 branch,
+    // not left to accident), while OPTIONS gets a normal 413 body.
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("GET"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    {
+        TestClient client(port);
+        client.send(
+          "HEAD /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 100\r\n"
+          "\r\n");
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 413);
+        CHECK(resp.find("Connection: close") != std::string::npos);
+        CHECK(resp.find("Content-Length: 0") != std::string::npos);
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.size() == header_end + 4); // no body after the headers
+    }
+    {
+        TestClient client(port);
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 100\r\n"
+          "\r\n");
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 413);
+        CHECK(resp.find("Connection: close") != std::string::npos);
+        // Unlike HEAD, OPTIONS gets a normal 413 body - pin it too.
+        const auto header_end = resp.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(resp.find("Content-Length: 23") != std::string::npos);
+        CHECK(resp.substr(header_end + 4) == "413 Payload Too Large\r\n");
+    }
+    {
+        // Under-limit OPTIONS to a matched route must still get the normal
+        // auto-generated response (204 + Allow, absent
+        // CROW_RETURNS_OK_ON_HTTP_OPTIONS_REQUEST) - the cap must not
+        // interfere with a request that doesn't exceed it.
+        TestClient client(port);
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: 0\r\n"
+          "\r\n");
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 204);
+        CHECK(resp.find("Allow: OPTIONS, HEAD, GET") != std::string::npos);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("Expect: 100-continue does not downgrade a deferred 404/405 to 200", "[http][max_body_size]")
+{
+    // handle_header()'s "100 Continue" write goes through do_write_sync(),
+    // which must not clear res: handle_initial() may already have recorded a
+    // deferred 404/405 there (catch_all = true, no res.end() yet) for an
+    // unmatched route/method, so the max_body_size cap and linger-drain can
+    // still apply to it (see "unmatched URL still applies the app limit"
+    // above). Without the guard, both requests below get 200 OK instead.
+    SimpleApp app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    SECTION("unmatched URL")
+    {
+        TestClient client(port);
+        client.send(
+          "POST /missing HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Expect: 100-continue\r\n"
+          "Content-Length: 5\r\n"
+          "\r\n"
+          "hello");
+        const auto resp = client.receive();
+        CHECK(resp.find("100 Continue") != std::string::npos);
+        CHECK(status_of(resp) == 404);
+    }
+
+    SECTION("wrong method on a matched route")
+    {
+        TestClient client(port);
+        client.send(
+          "PUT /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Expect: 100-continue\r\n"
+          "Content-Length: 5\r\n"
+          "\r\n"
+          "hello");
+        const auto resp = client.receive();
+        CHECK(resp.find("100 Continue") != std::string::npos);
+        CHECK(status_of(resp) == 405);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size per-route override does not affect a matched-route OPTIONS auto-response", "[http][max_body_size]")
+{
+    // An auto-generated OPTIONS response is answered from the headers alone;
+    // the body is never stored or routed, so only the app-wide limit decides
+    // between the normal 204 and a 413. A route's .max_body_size() override
+    // must neither tighten nor widen that decision.
+    SimpleApp app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("POST"_method)
+      .max_body_size(10)([](const request& req) {
+          return req.body;
+      });
+    CROW_ROUTE(app, "/wide")
+      .methods("POST"_method)
+      .max_body_size(100000)([](const request& req) {
+          return req.body;
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    SECTION("a tighter route override does not reject a body the app cap allows")
+    {
+        TestClient client(port);
+        const std::string payload(500, 'x'); // > 10 (route override), < 1000 (app cap)
+        client.send(
+          "OPTIONS /upload HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: " +
+          std::to_string(payload.size()) + "\r\n"
+                                            "\r\n" +
+          payload);
+        const auto resp = client.receive();
+        CHECK(status_of(resp) == 204);
+        CHECK(resp.find("Allow: OPTIONS, HEAD, POST") != std::string::npos);
+    }
+
+    SECTION("a looser route override does not widen the app cap")
+    {
+        TestClient client(port);
+        const std::string payload(5000, 'x'); // > 1000 (app cap), < 100000 (route override)
+        client.send(
+          "OPTIONS /wide HTTP/1.1\r\n"
+          "Host: localhost\r\n"
+          "Content-Length: " +
+          std::to_string(payload.size()) + "\r\n"
+                                            "\r\n" +
+          payload);
+        CHECK(status_of(client.receive()) == 413);
+    }
+
+    app.stop();
+}
+
+
+TEST_CASE("max_body_size applies to a catchall route", "[http][max_body_size]")
+{
+    // Pins effective_max_body_size()'s catch_all branch: a genuine catchall
+    // dispatch has no per-route override, so the app-wide cap always governs
+    // catchall routes. This is security-relevant: a regression here would
+    // silently re-allow unlimited bodies on catchall routes.
+    std::atomic<bool> handler_ran{false};
+    SimpleApp app;
+    app.max_body_size(8);
+
+    CROW_CATCHALL_ROUTE(app)([&handler_ran](const request&, response& res) {
+        handler_ran = true;
+        res.code = 200;
+    });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+    const auto port = app.port();
+
+    TestClient client(port);
+    const std::string payload(100, 'x');
+    client.send(
+      "POST /unmatched HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: " +
+      std::to_string(payload.size()) + "\r\n"
+                                        "\r\n" +
+      payload);
+    CHECK(status_of(client.receive()) == 413);
+    CHECK_FALSE(handler_ran);
+
+    app.stop();
+}
+
+TEST_CASE("max_body_size applies to a within-limit wrong-method request", "[http][max_body_size]")
+{
+    // Pins the within-limit wrong-method case (the over-limit one is covered
+    // by "wrong method still applies the app limit" above): the body must
+    // still be read into req.body before the deferred 405 is written via the
+    // catch-all path.
+    struct BodyCaptureMiddleware
+    {
+        std::mutex mutex;
+        std::string captured_body;
+
+        struct context
+        {};
+
+        void before_handle(request& req, response& /*res*/, context& /*ctx*/)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            captured_body = req.body;
+        }
+
+        void after_handle(request& /*req*/, response& /*res*/, context& /*ctx*/) {}
+    };
+
+    App<BodyCaptureMiddleware> app;
+    app.max_body_size(1000);
+
+    CROW_ROUTE(app, "/upload")
+      .methods("GET"_method)([] {
+          return "ok";
+      });
+
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    TestClient client(app.port());
+    client.send(
+      "POST /upload HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Content-Length: 5\r\n"
+      "\r\n"
+      "hello");
+    const auto resp = client.receive();
+    CHECK(status_of(resp) == 405);
+
+    auto& probe = app.get_middleware<BodyCaptureMiddleware>();
+    std::string captured_body;
+    {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        captured_body = probe.captured_body;
+    }
+    CHECK(captured_body == "hello");
+
+    app.stop();
+}
