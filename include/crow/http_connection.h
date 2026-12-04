@@ -158,10 +158,11 @@ namespace crow
                 return 1;
             }
 
-            if (parser_.has_incoming_body() && handler_->uses_body_sink(*routing_handle_result_))
+            if (parser_.has_incoming_body())
             {
                 try
                 {
+                    // A null sink means the matched route has no factory: the body stays in req.body.
                     parser_.open_body_sink(handler_->make_body_sink(*routing_handle_result_, req_));
                 }
                 catch (const std::exception& e)

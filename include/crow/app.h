@@ -568,11 +568,6 @@ namespace crow
             return router_.make_body_sink(found, req);
         }
 
-        bool uses_body_sink(const routing_handle_result& found) const
-        {
-            return router_.uses_body_sink(found);
-        }
-
         self_t& register_blueprint(Blueprint& blueprint)
         {
             router_.register_blueprint(blueprint);

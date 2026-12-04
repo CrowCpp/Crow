@@ -1956,12 +1956,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             return rules[found.rule_index];
         }
 
-        bool uses_body_sink(const routing_handle_result& found) const
-        {
-            const BaseRule* rule = matched_rule(found);
-            return rule && static_cast<bool>(rule->body_sink_factory_);
-        }
-
         std::unique_ptr<BodySink> make_body_sink(const routing_handle_result& found, const request& req) const
         {
             const BaseRule* rule = matched_rule(found);

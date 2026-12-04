@@ -273,18 +273,4 @@ namespace crow
         HANDLE handle_{INVALID_HANDLE_VALUE};
 #endif
     };
-
-    /// Convenience for `rule.body_sink(FileBodySink::factory(directory))`.
-    /// `routing.h`'s `.body_sink(...)` is a plain member so it doesn't need
-    /// this header; this is a free function (rather than a `.body_file(...)`
-    /// member alongside it) so that `crow/file_body_sink.h` stays opt-in and
-    /// routing.h doesn't have to name `FileBodySink`. Usable as e.g.
-    /// `crow::body_file(CROW_ROUTE(app, "/upload").methods("POST"_method),
-    /// "uploads")([](const request&){ ... });`.
-    template<typename Rule>
-    Rule& body_file(Rule& rule, std::string directory = {})
-    {
-        rule.body_sink(FileBodySink::factory(std::move(directory)));
-        return rule;
-    }
 } // namespace crow

@@ -57,14 +57,6 @@ CROW_ROUTE(app, "/upload")
   });
 ```
 
-`crow::body_file(rule, directory)` is a shorthand for
-`rule.body_sink(crow::FileBodySink::factory(directory))` - the line above
-could equally be written
-`crow::body_file(CROW_ROUTE(app, "/upload").methods(...), "uploads")(...)`.
-It's a free function rather than a `.body_file(...)` route method so that
-`crow/file_body_sink.h` can stay opt-in (`routing.h` never has to name
-`FileBodySink`).
-
 `crow::FileBodySink::factory(directory)` resolves `directory` to an absolute
 path once, at the point you call it, and throws
 `std::filesystem::filesystem_error` if it does not already exist — Crow does

@@ -397,35 +397,6 @@ TEST_CASE("request_body_file", "[http][body_file]")
     app.stop();
 }
 
-TEST_CASE("crow::body_file() is equivalent to .body_sink(FileBodySink::factory(...))", "[http][body_file]")
-{
-    TempDir dir;
-    SimpleApp app;
-    app.max_body_size(1024 * 1024);
-
-    crow::body_file(CROW_ROUTE(app, "/upload").methods("POST"_method), dir.path.string())(
-      [](const request& req) {
-          auto* file = FileBodySink::from(req);
-          return file ? std::string("file:") + read_all(file->path()) : std::string("nobody");
-      });
-
-    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
-    REQUIRE(app.wait_for_server_start() == std::cv_status::no_timeout);
-
-    TestClient client(app.port());
-    client.send(
-      "POST /upload HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Length: 5\r\n"
-      "\r\n"
-      "hello");
-    const auto response = client.receive();
-    CHECK(response.find("HTTP/1.1 200") != std::string::npos);
-    CHECK(http_body(response) == "file:hello");
-
-    app.stop();
-}
-
 TEST_CASE("request_body_file keep() survives a copied request", "[http][body_file]")
 {
     // Regression test for the copy trap: the flag that used to live on
