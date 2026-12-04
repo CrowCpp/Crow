@@ -1,8 +1,8 @@
 #pragma once
 
-// Opt-in: not included by "crow.h" or "crow/parser.h". A build that has no
-// writable filesystem, or that disables RTTI (`-fno-rtti`, `-DASIO_NO_TYPEID`),
-// can use `crow::BodySink` directly and never pull this header in.
+// Opt-in for modular builds: not included by "crow.h" or "crow/parser.h", so a
+// build that avoids <filesystem> and the operating system's file API can use
+// `crow::BodySink` directly. The amalgamated "crow_all.h" includes it.
 
 #include <algorithm>
 #include <cstddef>
@@ -55,12 +55,15 @@ namespace crow
             };
         }
 
-        /// The `FileBodySink` behind `req.body_sink`, or `nullptr` if the route
-        /// used a different sink (or none). Uses `dynamic_cast` and so needs
-        /// RTTI - see the "opt-in" note at the top of this header.
+        /// The `FileBodySink` behind `req.body_sink`, or `nullptr` if no sink
+        /// was created (for example, a bodyless request). Precondition: the
+        /// route was configured with `FileBodySink::factory(...)`. This is a
+        /// `static_cast` without a runtime check, so calling it on a route with
+        /// a different sink is undefined behavior; use `req.body_sink` as
+        /// `BodySink*` for an arbitrary sink.
         static FileBodySink* from(const request& req)
         {
-            return dynamic_cast<FileBodySink*>(req.body_sink.get());
+            return static_cast<FileBodySink*>(req.body_sink.get());
         }
 
         FileBodySink(const FileBodySink&) = delete;

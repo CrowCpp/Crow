@@ -150,7 +150,7 @@ TEST_CASE("request_body_file", "[http][body_file]")
 
     CROW_ROUTE(app, "/memory")
       .methods("POST"_method)([](const request& req) {
-          return std::string(FileBodySink::from(req) ? "file" : "memory") + ':' + req.body;
+          return std::string("memory:") + req.body;
       });
 
     CROW_ROUTE(app, "/upload")
@@ -724,7 +724,6 @@ TEST_CASE("request_body_sink", "[http][body_file]")
     auto buf = std::make_shared<std::string>();
     std::atomic<std::size_t> body_size{999};
     std::atomic<std::size_t> body_capacity{999};
-    std::atomic<bool> had_file{true};
     SimpleApp app;
     app.max_body_size(1024 * 1024);
 
@@ -734,10 +733,9 @@ TEST_CASE("request_body_sink", "[http][body_file]")
           auto sink = std::make_unique<VectorSink>();
           sink->buf = buf;
           return sink;
-      })([buf, &body_size, &body_capacity, &had_file](const request& req) {
+      })([buf, &body_size, &body_capacity](const request& req) {
           body_size = req.body.size();
           body_capacity = req.body.capacity();
-          had_file = static_cast<bool>(FileBodySink::from(req));
           return req.body.empty() ? *buf : req.body;
       });
 
@@ -752,7 +750,6 @@ TEST_CASE("request_body_sink", "[http][body_file]")
     CHECK(http_body(client.receive()) == payload);
     CHECK(body_size.load() == 0);
     CHECK(body_capacity.load() < payload.size());
-    CHECK_FALSE(had_file.load());
 
     app.stop();
 }
@@ -1135,8 +1132,8 @@ TEST_CASE("request_body_sink calling body_sink() again replaces the factory", "[
           auto sink = std::make_unique<VectorSink>();
           sink->buf = buf;
           return sink;
-      })([buf](const request& req) {
-          return FileBodySink::from(req) ? std::string("file") : *buf;
+      })([buf](const request&) {
+          return *buf;
       });
 
     auto server = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();

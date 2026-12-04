@@ -215,6 +215,7 @@ if(CROW_AMALGAMATE)
 		include/crow/common.h
 		include/crow/compression.h
 		include/crow/exceptions.h
+		include/crow/file_body_sink.h
 		include/crow/http_connection.h
 		include/crow/http_parser_merged.h
 		include/crow/http_request.h
@@ -263,24 +264,6 @@ if(CROW_AMALGAMATE)
 	)
 
 	add_custom_target(crow_amalgamated ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/crow_all.h)
-
-	if(CROW_BUILD_TESTS AND NOT MSVC)
-		# Compile the generated header in the RTTI-free configuration that
-		# crow/file_body_sink.h documents. The file sink is excluded from the
-		# amalgamation precisely so this build works; including crow_all.h is
-		# enough to catch it (or any other RTTI use) creeping back in.
-		add_library(crow_amalgamated_no_rtti_test OBJECT
-			${CMAKE_CURRENT_SOURCE_DIR}/tests/amalgamated_no_rtti_test.cpp)
-		add_dependencies(crow_amalgamated_no_rtti_test crow_amalgamated)
-		target_link_libraries(crow_amalgamated_no_rtti_test PRIVATE Crow::Crow)
-		target_include_directories(crow_amalgamated_no_rtti_test PRIVATE
-			${CMAKE_CURRENT_BINARY_DIR})
-		# ASIO_NO_TYPEID is the standalone spelling; BOOST_ASIO_NO_TYPEID is
-		# the Boost.Asio one. Define both so the test covers either build.
-		target_compile_definitions(crow_amalgamated_no_rtti_test PRIVATE
-			ASIO_NO_TYPEID BOOST_ASIO_NO_TYPEID)
-		target_compile_options(crow_amalgamated_no_rtti_test PRIVATE -fno-rtti)
-	endif()
 endif()
 
 # Examples

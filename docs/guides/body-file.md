@@ -6,7 +6,8 @@ the same amount of RAM as the file.
 
 A route can divert body bytes **while they arrive** to a sink instead, via
 `#!cpp .body_sink(factory)`. The built-in sink is a unique file
-(`crow::FileBodySink`, an opt-in header — see below); you can also supply
+(`crow::FileBodySink`, included in the amalgamated header and opt-in for
+modular builds — see below); you can also supply
 your own (flash, SD, a bounded buffer) when there is no writable filesystem.
 
 The handler still runs only after the full body has been received. The sink
@@ -82,8 +83,7 @@ the descriptor.
 A client that disconnects before the body is complete never reaches the
 handler; the partial file is removed. Bodyless GET/HEAD (and
 `Content-Length: 0`) do not create a file — `crow::FileBodySink::from(req)`
-returns `nullptr` in that case, same as for any route where the body didn't
-go to this sink.
+returns `nullptr` because no sink was created.
 
 This cleanup runs during normal process teardown only. If the server
 process itself dies mid-upload (killed, OOM, power loss) the partial
@@ -92,10 +92,13 @@ directory. Applications that use `body_sink` in production should account
 for this operationally — e.g. a periodic job that removes `crow-body-*`
 files older than some age from the upload directory.
 
-`crow::FileBodySink::from()` uses `dynamic_cast` and so needs RTTI; that is
-why this header is opt-in and never pulled in by `crow.h` or
-`crow/parser.h`. A build with `-fno-rtti` (or asio's `-DASIO_NO_TYPEID`) can
-use `crow::BodySink` directly and simply not include
+`crow::FileBodySink::from()` requires the route to be configured with
+`crow::FileBodySink::factory(...)`. It casts `req.body_sink` with no runtime
+check, so calling it on a route that used a different sink is undefined
+behavior — use `req.body_sink` as `crow::BodySink*` there instead. The header
+stays opt-in for modular builds because it pulls in `<filesystem>` and the
+operating system's file API; `crow_all.h` includes it. A build that avoids
+`<filesystem>` can use `crow::BodySink` directly and not include
 `crow/file_body_sink.h`.
 
 ## Custom sink
