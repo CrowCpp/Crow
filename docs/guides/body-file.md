@@ -13,15 +13,16 @@ your own (flash, SD, a bounded buffer) when there is no writable filesystem.
 The handler still runs only after the full body has been received. The sink
 is created (the factory runs) synchronously on the connection's io thread at
 headers-complete, before the `Host` header check, before middleware, and
-before `100 Continue` - so the factory must be fast and non-blocking (no slow
-allocations, no blocking I/O beyond a quick `open()`-style call), since it
-runs on the same thread serving other connections. `write()` is then called
-as body bytes arrive - which
+before `100 Continue`. `write()` is then called as body bytes arrive - which
 can be after an interim `100 Continue` has already been sent - and `finish()`
-runs once the full body has arrived. A sink that throws, or returns `false`
-from `write()`/`finish()`, ends the request as a 500 (draining the rest of
-the connection the same way an over-limit request does — see below); the
-route handler never runs.
+runs once the full body has arrived. All three callbacks run on the io
+thread, the same thread that serves every other connection: a slow or
+blocking implementation (a slow disk, a network call, a stalled write)
+stalls them all for as long as it runs. Keep all three fast and
+non-blocking. A sink that throws, or returns `false` from
+`write()`/`finish()`, ends the request as a 500 (draining the rest of the
+connection the same way an over-limit request does — see below); the route
+handler never runs.
 
 This is the request-side counterpart of returning a file with
 `response.set_static_file_info()`: the payload is never held as one string.
@@ -88,10 +89,10 @@ files older than some age from the upload directory.
 `crow::FileBodySink::factory(...)`. It casts `req.body_sink` with no runtime
 check, so calling it on a route that used a different sink is undefined
 behavior — use `req.body_sink` as `crow::BodySink*` there instead. The header
-stays opt-in for modular builds because it pulls in `<filesystem>` and the
-operating system's file API; `crow_all.h` includes it. A build that avoids
-`<filesystem>` can use `crow::BodySink` directly and not include
-`crow/file_body_sink.h`.
+stays opt-in for modular builds because it pulls in the operating system's
+file API; `<filesystem>` is already used by Crow's core (`utility.h`).
+`crow_all.h` includes it, so an amalgamated build gets `FileBodySink` without
+an extra include.
 
 ## Custom sink
 
@@ -103,8 +104,8 @@ struct FlashSink : crow::BodySink {
 
 CROW_ROUTE(app, "/upload")
   .methods(crow::HTTPMethod::Post)
-  .body_sink([](const crow::request& req) -> std::unique_ptr<crow::BodySink> {
-      return std::make_unique<FlashSink>(req);
+  .body_sink([](const crow::request&) -> std::unique_ptr<crow::BodySink> {
+      return std::make_unique<FlashSink>();
   })
   ([](const crow::request&) {
       return crow::response(200);
@@ -117,13 +118,6 @@ factory can apply a per-peer policy), but not `body` or `body_sink` yet.
 Returning `nullptr` from the factory means "no sink for this request" — the
 body goes to `req.body` as usual, it is not an error. Throwing from the
 factory, or from `write()`/`finish()`, is a 500.
-
-The factory, `write()`, and `finish()` all run on the connection's io
-thread — the same thread that services every other connection multiplexed
-on it. A sink that blocks (a slow disk, a network call) stalls all of them
-for as long as it runs; keep every one of the three fast and non-blocking.
-If a sink genuinely needs slow I/O, hand the bytes to a queue/worker thread
-from `write()` and return promptly instead of doing the slow work inline.
 
 Calling `.body_sink(...)` again on the same route replaces the factory
 (last-call-wins).

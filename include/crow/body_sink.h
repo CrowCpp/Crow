@@ -24,7 +24,7 @@ namespace crow
     /// `write()` and `finish()`, like the factory, run on the connection's io
     /// thread - a slow or blocking implementation (network I/O, a stalled
     /// disk) stalls every other connection multiplexed on that thread. Keep
-    /// both fast and non-blocking; `FileBodySink` does a single buffered
+    /// all three fast and non-blocking; `FileBodySink` does a single buffered
     /// `write()`/`WriteFile()` call per invocation.
     ///
     /// An implementation that owns an external resource (e.g. a file) should
@@ -43,8 +43,7 @@ namespace crow
     /// `req` carries method, url, headers and `remote_ip_address` (set before the
     /// factory runs); `req.body` and `req.body_sink` are not yet populated.
     /// Returning `nullptr` keeps the body in `req.body` instead of diverting it.
-    /// Runs synchronously on the connection's io thread (see above) - it must be
-    /// fast and non-blocking, since it stalls every connection multiplexed on
-    /// that thread until it returns.
+    /// Runs synchronously on the connection's io thread; see the note on
+    /// blocking above.
     using BodySinkFactory = std::function<std::unique_ptr<BodySink>(const request&)>;
 } // namespace crow

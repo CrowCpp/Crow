@@ -1,8 +1,9 @@
 #pragma once
 
 // Opt-in for modular builds: not included by "crow.h" or "crow/parser.h", so a
-// build that avoids <filesystem> and the operating system's file API can use
-// `crow::BodySink` directly. The amalgamated "crow_all.h" includes it.
+// build that only needs a custom sink can use `crow::BodySink` without the
+// operating system's file API. Crow's core already uses <filesystem>. The
+// amalgamated "crow_all.h" includes it.
 
 #include <algorithm>
 #include <cstddef>

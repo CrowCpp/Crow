@@ -84,7 +84,7 @@ You can also access the URL parameters in the handler using `#!cpp req.url_param
 
 To cap the request body for one route, use `#!cpp .max_body_size(bytes)` (see [Request body size](app.md#request-body-size)). Without a per-route value, `#!cpp app.max_body_size()` applies, including on 404 and 405.
 
-To write a large request body to a file (or a custom sink) while it is received instead of filling `req.body`, use `#!cpp .body_sink(...)`. The factory runs synchronously on the connection's io thread, so keep it fast and non-blocking. See [Request body files](body-file.md).
+To write a large request body to a file (or a custom sink) while it is received instead of filling `req.body`, use `#!cpp .body_sink(...)`. See [Request body files](body-file.md) for factory timing and the io-thread rules that apply to the factory, `write()`, and `finish()`.
 
 !!! note "Note &nbsp;&nbsp;&nbsp;&nbsp; <span class="tag">[:octicons-feed-tag-16: master](https://github.com/CrowCpp/Crow)</span>"
 
