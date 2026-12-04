@@ -175,8 +175,8 @@ namespace crow
         {
             std::error_code ec;
             std::filesystem::path dir = directory.empty() ?
-                                           std::filesystem::temp_directory_path(ec) :
-                                           std::filesystem::absolute(directory, ec);
+                                          std::filesystem::temp_directory_path(ec) :
+                                          std::filesystem::absolute(directory, ec);
             if (ec)
                 throw std::filesystem::filesystem_error("body_file directory unavailable", directory, ec);
             if (!std::filesystem::is_directory(dir, ec) || ec)

@@ -45,7 +45,9 @@ int main()
           std::string preview(raw, read_count);
           std::replace_if(
             preview.begin(), preview.end(),
-            [](unsigned char c) { return c < 0x20 || c > 0x7e; },
+            [](unsigned char c) {
+                return c < 0x20 || c > 0x7e;
+            },
             '.');
 
           crow::json::wvalue reply;

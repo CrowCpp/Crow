@@ -351,7 +351,7 @@ TEST_CASE("request_body_file", "[http][body_file]")
         REQUIRE(std::filesystem::exists(kept));
         CHECK(read_all(kept) == "abc");
 #ifndef _WIN32
-        struct stat st {};
+        struct stat st{};
         REQUIRE(::stat(kept.c_str(), &st) == 0);
         CHECK((st.st_mode & 0777) == 0600);
 #endif
