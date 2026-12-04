@@ -1,6 +1,7 @@
 #define CROW_ENABLE_DEBUG
 #define CROW_LOG_LEVEL 0
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -132,6 +134,54 @@ namespace
     {
         bool write(const char*, std::size_t) override { throw 42; }
         bool finish() override { return true; }
+    };
+
+    class LogCapture : public crow::ILogHandler
+    {
+    public:
+        void log(const std::string& message, crow::LogLevel) override
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            lines_.push_back(message);
+        }
+
+        bool contains(const std::string& needle)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return std::any_of(lines_.begin(), lines_.end(), [&needle](const std::string& line) {
+                return line.find(needle) != std::string::npos;
+            });
+        }
+
+    private:
+        std::mutex mutex_;
+        std::vector<std::string> lines_;
+    };
+
+    // Replaces the process-wide logger for the duration of a test. Use it
+    // before starting the server: the failures are logged on its worker thread.
+    class ScopedLogCapture
+    {
+    public:
+        ScopedLogCapture():
+          saved_level_(crow::logger::get_current_log_level())
+        {
+            crow::logger::setLogLevel(crow::LogLevel::Error);
+            crow::logger::setHandler(&capture_);
+        }
+
+        ~ScopedLogCapture()
+        {
+            static crow::CerrLogHandler cerr_handler;
+            crow::logger::setHandler(&cerr_handler);
+            crow::logger::setLogLevel(saved_level_);
+        }
+
+        bool contains(const std::string& needle) { return capture_.contains(needle); }
+
+    private:
+        LogCapture capture_;
+        crow::LogLevel saved_level_;
     };
 
     std::string trim_crlf(std::string s)
@@ -1049,6 +1099,7 @@ TEST_CASE("request_body_sink a throwing write() or finish() is 500", "[http][bod
     // exception unwound into the worker loop's catch(std::exception&),
     // logged "Worker Crash" and left the client with no response at all
     // (and a non-std::exception ended the worker thread silently).
+    ScopedLogCapture logs;
     std::atomic<bool> handler_ran{false};
     SimpleApp app;
     app.max_body_size(1024 * 1024);
@@ -1114,6 +1165,10 @@ TEST_CASE("request_body_sink a throwing write() or finish() is 500", "[http][bod
       "\r\n"
       "x");
     CHECK(probe.receive().find("HTTP/1.1 500") != std::string::npos);
+
+    CHECK(logs.contains("Request body sink write failed for /throw-write: write blew up"));
+    CHECK(logs.contains("Request body sink finish failed for /throw-finish: finish blew up"));
+    CHECK(logs.contains("Request body sink write failed for /throw-write-nonstd: unknown exception"));
 
     app.stop();
 }
@@ -1190,6 +1245,7 @@ TEST_CASE("request_body_sink a factory returning nullptr keeps the body in req.b
 
 TEST_CASE("request_body_sink a throwing factory is 500", "[http][body_file]")
 {
+    ScopedLogCapture logs;
     std::atomic<bool> handler_ran{false};
     SimpleApp app;
     app.max_body_size(1024 * 1024);
@@ -1217,6 +1273,7 @@ TEST_CASE("request_body_sink a throwing factory is 500", "[http][body_file]")
     CHECK(response.find("HTTP/1.1 500") != std::string::npos);
     CHECK(response.find("Connection: close") != std::string::npos);
     CHECK_FALSE(handler_ran.load());
+    CHECK(logs.contains("Request body sink factory failed for /throw: sink open"));
 
     app.stop();
 }
@@ -1239,6 +1296,7 @@ TEST_CASE("request_body_file per-request open failure is 500 and leaves no file"
 {
     // The directory exists (and is required to) when the route is set up;
     // simulate it disappearing before a request actually opens a file.
+    ScopedLogCapture logs;
     TempDir dir;
     const auto vanishing = dir.path / "vanishing";
     std::filesystem::create_directories(vanishing);
@@ -1271,6 +1329,7 @@ TEST_CASE("request_body_file per-request open failure is 500 and leaves no file"
     CHECK(response.find("Connection: close") != std::string::npos);
     CHECK_FALSE(handler_ran.load());
     CHECK_FALSE(std::filesystem::exists(vanishing));
+    CHECK(logs.contains("Request body sink factory failed for /upload: crow::FileBodySink:"));
 
     app.stop();
 }

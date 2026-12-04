@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -71,9 +72,10 @@ namespace crow
 
         ~FileBodySink() override
         {
-            if (!close_handle())
+            std::string close_error;
+            if (!close_handle(&close_error))
             {
-                CROW_LOG_WARNING << "FileBodySink: failed to close " << path_;
+                CROW_LOG_WARNING << "FileBodySink: failed to close " << path_ << ": " << close_error;
             }
             if (!keep_ && !path_.empty())
             {
@@ -99,6 +101,8 @@ namespace crow
                 {
                     if (errno == EINTR)
                         continue;
+                    const int error = errno;
+                    CROW_LOG_ERROR << "FileBodySink: write failed for " << path_ << ": " << std::strerror(error);
                     return false;
                 }
                 // For a regular file, ::write() returning 0 without an error is
@@ -106,7 +110,10 @@ namespace crow
                 // applies, and this fd is never opened non-blocking); treated as
                 // failure defensively rather than looping forever.
                 if (n == 0)
+                {
+                    CROW_LOG_ERROR << "FileBodySink: write returned 0 for " << path_;
                     return false;
+                }
                 written += static_cast<std::size_t>(n);
             }
             return true;
@@ -122,8 +129,18 @@ namespace crow
                 // and 64-bit Windows alike.
                 const DWORD chunk = static_cast<DWORD>(
                   std::min<std::size_t>(length - written, static_cast<std::size_t>(MAXDWORD)));
-                if (!WriteFile(handle_, data + written, chunk, &n, nullptr) || n == 0)
+                if (!WriteFile(handle_, data + written, chunk, &n, nullptr))
+                {
+                    const DWORD error = GetLastError();
+                    CROW_LOG_ERROR << "FileBodySink: write failed for " << path_ << ": "
+                                   << std::system_category().message(static_cast<int>(error));
                     return false;
+                }
+                if (n == 0)
+                {
+                    CROW_LOG_ERROR << "FileBodySink: write returned 0 for " << path_;
+                    return false;
+                }
                 written += n;
             }
             return true;
@@ -132,7 +149,11 @@ namespace crow
 
         bool finish() override
         {
-            return close_handle();
+            std::string close_error;
+            if (close_handle(&close_error))
+                return true;
+            CROW_LOG_ERROR << "FileBodySink: close failed for " << path_ << ": " << close_error;
+            return false;
         }
 
         /// The path of the file, valid once the factory has created it.
@@ -217,20 +238,30 @@ namespace crow
         {}
 #endif
 
-        bool close_handle()
+        bool close_handle(std::string* error = nullptr)
         {
 #ifndef _WIN32
             if (fd_ < 0)
                 return true;
             const int fd = fd_;
             fd_ = -1;
-            return ::close(fd) == 0;
+            if (::close(fd) == 0)
+                return true;
+            const int close_error = errno;
+            if (error)
+                *error = std::strerror(close_error);
+            return false;
 #else
             if (handle_ == INVALID_HANDLE_VALUE)
                 return true;
             const HANDLE handle = handle_;
             handle_ = INVALID_HANDLE_VALUE;
-            return CloseHandle(handle) != 0;
+            if (CloseHandle(handle) != 0)
+                return true;
+            const DWORD close_error = GetLastError();
+            if (error)
+                *error = std::system_category().message(static_cast<int>(close_error));
+            return false;
 #endif
         }
 

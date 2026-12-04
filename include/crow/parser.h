@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -10,6 +11,7 @@
 #include "crow/common.h"
 #include "crow/http_request.h"
 #include "crow/http_parser_merged.h"
+#include "crow/logging.h"
 
 namespace crow
 {
@@ -109,8 +111,14 @@ namespace crow
                 {
                     ok = self->req.body_sink->write(at, length);
                 }
+                catch (const std::exception& e)
+                {
+                    CROW_LOG_ERROR << "Request body sink write failed for " << self->req.url << ": " << e.what();
+                    ok = false;
+                }
                 catch (...)
                 {
+                    CROW_LOG_ERROR << "Request body sink write failed for " << self->req.url << ": unknown exception";
                     ok = false;
                 }
                 if (!ok)
@@ -138,8 +146,14 @@ namespace crow
                 {
                     ok = self->req.body_sink->finish();
                 }
+                catch (const std::exception& e)
+                {
+                    CROW_LOG_ERROR << "Request body sink finish failed for " << self->req.url << ": " << e.what();
+                    ok = false;
+                }
                 catch (...)
                 {
+                    CROW_LOG_ERROR << "Request body sink finish failed for " << self->req.url << ": unknown exception";
                     ok = false;
                 }
                 if (!ok)

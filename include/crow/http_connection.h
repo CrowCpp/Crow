@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <vector>
 
@@ -163,8 +164,16 @@ namespace crow
                 {
                     parser_.open_body_sink(handler_->make_body_sink(*routing_handle_result_, req_));
                 }
+                catch (const std::exception& e)
+                {
+                    CROW_LOG_ERROR << "Request body sink factory failed for " << req_.url << ": " << e.what();
+                    body_error_status_ = status::INTERNAL_SERVER_ERROR;
+                    parser_.mark_body_error(body_error_status_);
+                    return 1;
+                }
                 catch (...)
                 {
+                    CROW_LOG_ERROR << "Request body sink factory failed for " << req_.url << ": unknown exception";
                     body_error_status_ = status::INTERNAL_SERVER_ERROR;
                     parser_.mark_body_error(body_error_status_);
                     return 1;
