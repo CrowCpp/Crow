@@ -39,7 +39,7 @@ namespace crow
     using tcp = asio::ip::tcp;
 
 #ifdef CROW_ENABLE_DEBUG
-    static std::atomic<int> connectionCount;
+    inline std::atomic<int> connectionCount{0};
 #endif
 
     /// An HTTP connection.
@@ -127,7 +127,9 @@ namespace crow
 #endif
 
             routing_handle_result_ = handler_->handle_initial(req_, res);
-            // if no route is found for the request method, return the response without parsing or processing anything further.
+            // If no route is found for the request method, return the response
+            // without parsing or processing anything further. Also covers the
+            // defensive req_.method >= HTTPMethod::InternalMethodCount fallback.
             if (!routing_handle_result_->rule_index && !routing_handle_result_->catch_all && (req_.method != HTTPMethod::Options || routing_handle_result_->method == HTTPMethod::InternalMethodCount))
             {
                 parser_.done();
@@ -136,8 +138,20 @@ namespace crow
             }
         }
 
-        void handle_header()
+        /// Apply `max_body_size` before 100-continue. Return 1 to skip the body (F_SKIPBODY).
+        int handle_header()
         {
+            const uint64_t limit = handler_->effective_max_body_size(*routing_handle_result_);
+            parser_.set_max_body_size(limit);
+
+            // limit == UINT64_MAX means unlimited, so this never rejects in the default case.
+            if (parser_.content_length != CROW_ULLONG_MAX &&
+                limit != UINT64_MAX && parser_.content_length > limit)
+            {
+                parser_.mark_payload_too_large();
+                return 1;
+            }
+
             // HTTP 1.1 Expect: 100-continue
             if (req_.http_ver_major == 1 && req_.http_ver_minor == 1 && get_header_value(req_.headers, "expect") == "100-continue")
             {
@@ -157,6 +171,7 @@ namespace crow
                 need_to_call_after_handlers_ = true;
                 complete_request();
             }
+            return 0;
         }
 
         void handle()
@@ -172,6 +187,21 @@ namespace crow
             add_keep_alive_ = req_.keep_alive;
             close_connection_ = req_.close_connection;
 
+            if (payload_too_large_)
+            {
+                req_.body.clear();
+                res = response(status::PAYLOAD_TOO_LARGE);
+                // response::operator=(&&) does not copy skip_body; set it explicitly
+                // so a HEAD request never gets a body, even on 413.
+                res.skip_body = (req_.method == HTTPMethod::Head);
+                res.set_header("Connection", "close");
+                res.end();
+                close_connection_ = true;
+                add_keep_alive_ = false;
+                need_to_call_after_handlers_ = true;
+                complete_request();
+                return;
+            }
             if (req_.check_version(1, 1)) // HTTP/1.1
             {
                 if (!req_.headers.count("host"))
@@ -414,7 +444,10 @@ namespace crow
                         transferred += to_transfer;
                     }
                 }
-                if (close_connection_)
+                // A 413 response leaves the read side open for do_read()'s
+                // linger_close() to drain instead of closing here, so a peer
+                // still mid-upload isn't RST'd before it reads the response.
+                if (close_connection_ && !payload_too_large_)
                 {
                     adaptor_.shutdown_readwrite();
                     adaptor_.close();
@@ -438,6 +471,7 @@ namespace crow
                   if (!ec)
                   {
                       bool ret = self->parser_.feed(self->buffer_.data(), bytes_transferred);
+                      self->payload_too_large_ = self->parser_.payload_too_large();
                       if (ret && self->adaptor_.is_open())
                       {
                           error_while_reading = false;
@@ -448,9 +482,26 @@ namespace crow
                   {
                       self->cancel_deadline_timer();
                       self->parser_.done();
-                      self->adaptor_.shutdown_read();
-                      self->adaptor_.close();
                       CROW_LOG_DEBUG << self << " from read(1) with description: \"" << http_errno_description(static_cast<http_errno>(self->parser_.http_errno)) << '\"';
+                      if (self->payload_too_large_)
+                      {
+                          // Only now that http_parser_execute() has returned do we
+                          // write the rejection response - never from inside the
+                          // on_body/on_headers_complete callback that detected the
+                          // overflow, so the write can't block an io thread while
+                          // the parser is mid-callback.
+                          self->handle();
+                          // The rejection response is now written; shut down the
+                          // write side and drain whatever the client still sends
+                          // instead of closing on unread bytes, which can RST a peer
+                          // that is still mid-upload before it reads the response.
+                          self->linger_close();
+                      }
+                      else
+                      {
+                          self->adaptor_.shutdown_read();
+                          self->adaptor_.close();
+                      }
                   }
                   else if (self->close_connection_)
                   {
@@ -471,35 +522,42 @@ namespace crow
               });
         }
 
-        void do_write()
+        /// Shut down the write side (FIN, not RST) after a rejection response and
+        /// discard whatever the client still sends, instead of closing on unread
+        /// bytes. Bounded by the same deadline timer a slow client already gets.
+        void linger_close()
+        {
+            adaptor_.shutdown_write();
+            start_deadline();
+            do_linger_read();
+        }
+
+        // Discards whatever bytes come in (the count doesn't matter - this is
+        // draining, not parsing) and keeps re-reading until the peer closes,
+        // errors, or the deadline timer set by linger_close() fires. Parsing
+        // has already aborted by the time this runs, so buffer_ is free to
+        // reuse.
+        void do_linger_read()
         {
             auto self = this->shared_from_this();
-            asio::async_write(
-              adaptor_.socket(), buffers_,
-              [self](const error_code& ec, std::size_t /*bytes_transferred*/) {
-                  self->res.clear();
-                  self->res_body_copy_.clear();
-                  if (!self->continue_requested)
+            adaptor_.socket().async_read_some(
+              asio::buffer(buffer_),
+              [self](const error_code& ec, std::size_t bytes_transferred) {
+                  // A peer that finishes uploading and shuts down its send
+                  // side (FIN) is normally reported as asio::error::eof with
+                  // bytes_transferred == 0. Keep the bytes_transferred check
+                  // as well: a zero-byte completion without an error would
+                  // otherwise re-enter do_linger_read() and spin on further
+                  // zero-byte completions until the deadline timer fires,
+                  // busy-looping one io thread for up to 5 s.
+                  if (!ec && bytes_transferred > 0 && self->adaptor_.is_open())
                   {
-                      self->parser_.clear();
+                      self->do_linger_read();
                   }
                   else
                   {
-                      self->continue_requested = false;
-                  }
-
-                  if (!ec)
-                  {
-                      if (self->close_connection_)
-                      {
-                          self->adaptor_.shutdown_write();
-                          self->adaptor_.close();
-                          CROW_LOG_DEBUG << self << " from write(1)";
-                      }
-                  }
-                  else
-                  {
-                      CROW_LOG_DEBUG << self << " from write(2)";
+                      self->cancel_deadline_timer();
+                      self->adaptor_.close();
                   }
               });
         }
@@ -514,14 +572,25 @@ namespace crow
                 CROW_LOG_DEBUG << this << " from write (sync)(2)";
             }
 
-            this->res.clear();
             this->res_body_copy_.clear();
             if (this->continue_requested)
             {
+                // This write is the interim "100 Continue" line, not the final
+                // response: handle_initial()/handle_header() may already have
+                // recorded a deferred 404/405 in res (catch_all = true, no
+                // res.end() yet) for an unmatched route, which must survive
+                // until the real final write. Clearing res here would silently
+                // downgrade that deferred rejection back to the default 200 -
+                // guarding on res.code instead (e.g. "only clear if code==200")
+                // is not equivalent: a legitimate non-100-continue final
+                // response can carry any non-200 code, and skipping its clear
+                // would leak that response's headers/body/code into the next
+                // request on the same keep-alive connection.
                 this->continue_requested = false;
             }
             else
             {
+                this->res.clear();
                 this->parser_.clear();
             }
 
@@ -576,6 +645,7 @@ namespace crow
         bool need_to_call_after_handlers_{};
         bool need_to_start_read_after_complete_{};
         bool add_keep_alive_{};
+        bool payload_too_large_{false};
 
         std::tuple<Middlewares...>* middlewares_;
         detail::context<Middlewares...> ctx_;

@@ -164,6 +164,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         std::string rule_;
         std::string name_;
         bool added_{false};
+        std::optional<uint64_t> max_body_size_override_;
 
         std::unique_ptr<BaseRule> rule_to_upgrade_;
 
@@ -623,6 +624,13 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             static_cast<self_t*>(this)->mw_indices_.template push<App, Middlewares...>();
             return static_cast<self_t&>(*this);
         }
+
+        /// Override the app-wide request body size limit for this route.
+        self_t& max_body_size(uint64_t bytes)
+        {
+            static_cast<self_t*>(this)->max_body_size_override_ = bytes;
+            return static_cast<self_t&>(*this);
+        }
     };
 
     /// A rule that can change its parameters during runtime.
@@ -761,6 +769,10 @@ namespace crow // NOTE: Already documented in "crow/app.h"
     using StaticRule = TaggedRule<>;
 
     constexpr size_t RULE_SPECIAL_REDIRECT_SLASH = 1;
+
+    /// Number of reserved rule_index slots (0 = not-found, 1 = RULE_SPECIAL_REDIRECT_SLASH).
+    /// PerMethod::rules preallocates exactly this many slots, so real rules start at this index.
+    constexpr size_t RULE_SPECIAL_COUNT = RULE_SPECIAL_REDIRECT_SLASH + 1;
 
     /// A search tree.
     class Trie
@@ -1692,7 +1704,8 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     bool rules_matched = false;
                     for (int i = 0; i < static_cast<int>(HTTPMethod::InternalMethodCount); i++)
                     {
-                        if (per_methods_[i].trie.find(req.url).rule_index)
+                        size_t rule_index = per_methods_[i].trie.find(req.url).rule_index;
+                        if (rule_index)
                         {
                             rules_matched = true;
 
@@ -1892,6 +1905,29 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             return blueprints_;
         }
 
+        /// Effective request body limit for a `handle_initial()` result.
+        ///
+        /// 404, 405, slash-redirect, and the matched-route OPTIONS
+        /// auto-response use `app_default`: no dispatched route owns the
+        /// request, so there is no per-route override to apply. An
+        /// auto-generated OPTIONS response is answered from the headers and
+        /// never stores a body anyway. A matched rule uses its own override
+        /// when set, otherwise `app_default`.
+        uint64_t effective_max_body_size(const routing_handle_result& found, uint64_t app_default) const
+        {
+            if (found.catch_all || found.rule_index < RULE_SPECIAL_COUNT)
+                return app_default;
+            if (found.method >= HTTPMethod::InternalMethodCount)
+                return app_default;
+            const auto& rules = per_methods_[static_cast<int>(found.method)].rules;
+            if (found.rule_index >= rules.size())
+                return app_default;
+            const BaseRule* rule = rules[found.rule_index];
+            if (!rule || !rule->max_body_size_override_)
+                return app_default;
+            return *rule->max_body_size_override_;
+        }
+
         std::function<void(crow::response&)>& exception_handler()
         {
             return exception_handler_;
@@ -1931,7 +1967,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             // rule index 0, 1 has special meaning; preallocate it to avoid duplication.
             PerMethod():
-              rules(2) {}
+              rules(RULE_SPECIAL_COUNT) {}
         };
         std::array<PerMethod, static_cast<int>(HTTPMethod::InternalMethodCount)> per_methods_;
         std::vector<std::unique_ptr<BaseRule>> all_rules_;
