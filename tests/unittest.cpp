@@ -2214,6 +2214,62 @@ TEST_CASE("multipart_view_empty_boundary")
     }
 } // multipart_view_empty_boundary
 
+TEST_CASE("multipart_boundary_followed_by_parameters")
+{
+    // The boundary is not always the last parameter of the Content-Type
+    // (e.g. Apache HttpClient sends `boundary=...; charset=UTF-8`).
+    const std::string test_string = "--CROW-BOUNDARY\r\nContent-Disposition: form-data; name=\"hello\"\r\n\r\nworld\r\n--CROW-BOUNDARY--\r\n";
+    const std::string content_types[] = {
+      "multipart/form-data; boundary=CROW-BOUNDARY; charset=UTF-8",
+      "multipart/form-data; boundary=CROW-BOUNDARY;charset=UTF-8",
+      "multipart/form-data; boundary=CROW-BOUNDARY ; charset=UTF-8",
+      "multipart/form-data; boundary=\"CROW-BOUNDARY\"; charset=UTF-8",
+      "multipart/form-data; boundary=\"CROW-BOUNDARY\";charset=UTF-8",
+    };
+
+    SimpleApp app;
+
+    CROW_ROUTE(app, "/multipart")
+    ([](const crow::request& req, crow::response& res) {
+        multipart::message msg(req);
+        res.body = msg.get_part_by_name("hello").body;
+        res.end();
+    });
+
+    CROW_ROUTE(app, "/multipart_view")
+    ([](const crow::request& req, crow::response& res) {
+        multipart::message_view msg(req);
+        res.body = std::string(msg.get_part_by_name("hello").body);
+        res.end();
+    });
+
+    app.validate();
+
+    for (const auto& content_type : content_types)
+    {
+        INFO(content_type);
+        for (const std::string url : {"/multipart", "/multipart_view"})
+        {
+            INFO(url);
+            request req;
+            response res;
+            req.url = url;
+            req.add_header("Content-Type", content_type);
+            req.body = test_string;
+
+            app.handle_full(req, res);
+
+            CHECK(res.code == 200);
+            CHECK(res.body == "world");
+        }
+
+        request req;
+        req.add_header("Content-Type", content_type);
+        req.body = test_string;
+        CHECK(multipart::message(req).dump() == test_string);
+    }
+} // multipart_boundary_followed_by_parameters
+
 TEST_CASE("send_file")
 {
 
