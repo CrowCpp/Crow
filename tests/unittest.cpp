@@ -2708,6 +2708,47 @@ TEST_CASE("keepalive_compressed_flag_applies_to_one_response")
 
     app.stop();
 } // keepalive_compressed_flag_applies_to_one_response
+
+// Regression test for #848: compressed = false was lost when the handler returned the response by value.
+TEST_CASE("compressed_flag_kept_on_returned_response")
+{
+    SimpleApp app;
+
+    const std::string text(512, 'a');
+
+    CROW_ROUTE(app, "/plain")
+    ([&]() {
+        response res(text);
+        res.compressed = false;
+        return res;
+    });
+
+    CROW_ROUTE(app, "/compress")
+    ([&]() {
+        return response(text);
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).use_compression(compression::algorithm::GZIP).run_async();
+    app.wait_for_server_start();
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /plain HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+        auto resp = c.receive();
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Encoding") == std::string::npos);
+    }
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /compress HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+        auto resp = c.receive();
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Encoding: gzip") != std::string::npos);
+    }
+
+    app.stop();
+} // compressed_flag_kept_on_returned_response
 #endif
 
 TEST_CASE("catchall")
