@@ -183,6 +183,12 @@ namespace crow
             headers = std::move(r.headers);
             completed_ = r.completed_;
             file_info = std::move(r.file_info);
+#ifdef CROW_ENABLE_COMPRESSION
+            compressed = r.compressed;
+#endif
+            manual_length_header = r.manual_length_header;
+            // skip_body is not copied: the router sets it on the connection's response
+            // for a HEAD request before the handler's returned response is assigned to it.
             return *this;
         }
 
