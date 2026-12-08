@@ -27,7 +27,6 @@ void broadcast(const string& msg)
 int main()
 {
     crow::SimpleApp app;
-    crow::mustache::set_base(".");
 
     CROW_ROUTE(app, "/")
     ([] {
