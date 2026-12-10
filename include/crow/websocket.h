@@ -265,7 +265,25 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             ///
             /// Sets a flag to destroy the object once the message is sent.
+            /// The Close frame is queued like send_text() and send_binary() queue their
+            /// frames, so messages sent before close() still go out before it.
             void close(std::string const& msg, uint16_t status_code) override
+            {
+                post([shared_this = this->shared_from_this(), msg, status_code]() {
+                    shared_this->close_now(msg, status_code);
+                });
+            }
+
+            /// Returns the IP address the connection was opened from, also once the socket is closed (empty for a Unix domain socket).
+            std::string get_remote_ip() override
+            {
+                return remote_ip_;
+            }
+
+        protected:
+            /// Send a close signal right away (when called from the connection's own handlers),
+            /// ahead of anything still waiting in the queue.
+            void close_now(std::string const& msg, uint16_t status_code)
             {
                 dispatch([shared_this = this->shared_from_this(), msg, status_code]() mutable {
                     shared_this->has_sent_close_ = true;
@@ -303,11 +321,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 });
             }
 
-            /// Returns the IP address the connection was opened from, also once the socket is closed (empty for a Unix domain socket).
-            std::string get_remote_ip() override
-            {
-                return remote_ip_;
-            }
+        public:
 
             /// Returns the TCP port of the remote endpoint, 0 when unavailable (Unix domain socket or socket already closed).
             uint16_t get_remote_port() override
@@ -660,7 +674,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 {
                     if (error_handler_)
                         error_handler_(*this, "RSV bits set without a negotiated extension.");
-                    close("", CloseStatusCode::ProtocolError);
+                    close_now("", CloseStatusCode::ProtocolError);
                     check_destroy(CloseStatusCode::ProtocolError);
                     return false;
                 }
@@ -668,7 +682,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 {
                     if (error_handler_)
                         error_handler_(*this, "Fragmented or oversized control frame.");
-                    close("", CloseStatusCode::ProtocolError);
+                    close_now("", CloseStatusCode::ProtocolError);
                     check_destroy(CloseStatusCode::ProtocolError);
                     return false;
                 }
@@ -680,7 +694,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                         {
                             if (error_handler_)
                                 error_handler_(*this, "Continuation frame without a message to continue.");
-                            close("", CloseStatusCode::ProtocolError);
+                            close_now("", CloseStatusCode::ProtocolError);
                             check_destroy(CloseStatusCode::ProtocolError);
                             return false;
                         }
@@ -696,7 +710,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                         {
                             if (error_handler_)
                                 error_handler_(*this, "New message before the fragmented message was finished.");
-                            close("", CloseStatusCode::ProtocolError);
+                            close_now("", CloseStatusCode::ProtocolError);
                             check_destroy(CloseStatusCode::ProtocolError);
                             return false;
                         }
@@ -732,11 +746,11 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                             {
                                 if (error_handler_)
                                     error_handler_(*this, "Invalid close frame.");
-                                close("", CloseStatusCode::ProtocolError);
+                                close_now("", CloseStatusCode::ProtocolError);
                             }
                             else
                             {
-                                close(fragment_.substr(message_start), status_code);
+                                close_now(fragment_.substr(message_start), status_code);
                             }
                         }
                         else
@@ -772,7 +786,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     {
                         if (error_handler_)
                             error_handler_(*this, "Reserved opcode.");
-                        close("", CloseStatusCode::ProtocolError);
+                        close_now("", CloseStatusCode::ProtocolError);
                         check_destroy(CloseStatusCode::ProtocolError);
                         return false;
                     }
@@ -820,7 +834,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 if (error_handler_)
                     error_handler_(*this, error);
                 if (!has_sent_close_)
-                    close("", CloseStatusCode::UnexpectedCondition);
+                    close_now("", CloseStatusCode::UnexpectedCondition);
                 check_destroy(CloseStatusCode::UnexpectedCondition);
                 return false;
             }
