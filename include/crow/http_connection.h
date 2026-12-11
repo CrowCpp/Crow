@@ -533,6 +533,8 @@ namespace crow
         {
             CROW_LOG_DEBUG << this << " timer cancelled: " << &task_timer_ << ' ' << task_id_;
             task_timer_.cancel(task_id_);
+            // the task is gone, so drop the identifier instead of cancelling it again later
+            task_id_ = detail::task_timer::identifier_type{};
         }
 
         void start_deadline(/*int timeout = 5*/)
