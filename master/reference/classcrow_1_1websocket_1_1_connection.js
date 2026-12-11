@@ -5,6 +5,7 @@ var classcrow_1_1websocket_1_1_connection =
     [ "build_header", "classcrow_1_1websocket_1_1_connection.html#a2fc995281b9452b56f743294baa7ed17", null ],
     [ "call_handler", "classcrow_1_1websocket_1_1_connection.html#a68639e53aaf9ef63bacef237fb9cbe63", null ],
     [ "close", "classcrow_1_1websocket_1_1_connection.html#a4fab99ae7f8e269480d5842cff1daf88", null ],
+    [ "close_now", "classcrow_1_1websocket_1_1_connection.html#a90f3f06f422f219f73c5960fe8668c0d", null ],
     [ "dispatch", "classcrow_1_1websocket_1_1_connection.html#a0d7758d7d22d74ee9ed17c8c7df0a380", null ],
     [ "do_read", "classcrow_1_1websocket_1_1_connection.html#a1049d7689f068379e98954bfb04bee5c", null ],
     [ "do_write", "classcrow_1_1websocket_1_1_connection.html#a787dde96965bf30d994bbc5fb3388281", null ],

@@ -161,6 +161,7 @@ Static Public Member Functions</h2></td></tr>
 </table><table class="memberdecls">
 <tr class="heading"><td colspan="2"><h2 id="header-pro-methods" class="groupheader"><a id="pro-methods" name="pro-methods"></a>
 Protected Member Functions</h2></td></tr>
+<tr class="memitem:a90f3f06f422f219f73c5960fe8668c0d" id="r_a90f3f06f422f219f73c5960fe8668c0d"><td class="memItemLeft" align="right" valign="top">void&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="#a90f3f06f422f219f73c5960fe8668c0d">close_now</a> (std::string const &amp;msg, uint16_t status_code)</td></tr>
 <tr class="memitem:a2fc995281b9452b56f743294baa7ed17" id="r_a2fc995281b9452b56f743294baa7ed17"><td class="memItemLeft" align="right" valign="top"><a id="a2fc995281b9452b56f743294baa7ed17" name="a2fc995281b9452b56f743294baa7ed17"></a>
 std::string&#160;</td><td class="memItemRight" valign="bottom"><b>build_header</b> (int <a class="el" href="#a6d74305323202dc7ebd07cbd3ee19f98">opcode</a>, size_t size)</td></tr>
 <tr class="memdesc:a2fc995281b9452b56f743294baa7ed17"><td class="mdescLeft">&#160;</td><td class="mdescRight">Generate the websocket headers using an opcode and the message size (in bytes). <br /></td></tr>
@@ -261,9 +262,41 @@ template&lt;typename Adaptor, typename Handler&gt; </div>
 </div><div class="memdoc">
 
 <p>Send a close signal. </p>
-<p>Sets a flag to destroy the object once the message is sent. </p>
+<p>Sets a flag to destroy the object once the message is sent. The Close frame is queued like <a class="el" href="#a595b84a3c7206d4923286ac863b45ffb" title="Send a plaintext message.">send_text()</a> and <a class="el" href="#ac8ba4036c9777f0e3af3531791d8ca62" title="Send a binary encoded message.">send_binary()</a> queue their frames, so messages sent before <a class="el" href="#a4fab99ae7f8e269480d5842cff1daf88" title="Send a close signal.">close()</a> still go out before it. </p>
 
 <p>Implements <a class="el" href="structcrow_1_1websocket_1_1connection.html">crow::websocket::connection</a>.</p>
+
+</div>
+</div>
+<a id="a90f3f06f422f219f73c5960fe8668c0d" name="a90f3f06f422f219f73c5960fe8668c0d"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a90f3f06f422f219f73c5960fe8668c0d">&#9670;&#160;</a></span>close_now()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename Adaptor, typename Handler&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">void <a class="el" href="classcrow_1_1websocket_1_1_connection.html">crow::websocket::Connection</a>&lt; Adaptor, Handler &gt;::close_now </td>
+          <td>(</td>
+          <td class="paramtype">std::string const &amp;</td>          <td class="paramname"><span class="paramname"><em>msg</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">uint16_t</td>          <td class="paramname"><span class="paramname"><em>status_code</em></span>&#160;)</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel protected">protected</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Send a close signal right away (when called from the connection's own handlers), ahead of anything still waiting in the queue. </p>
 
 </div>
 </div>
