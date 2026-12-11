@@ -192,9 +192,13 @@ namespace crow
                 const std::string_view to_return = header.substr(found + boundary_text.size());
                 if (!to_return.empty() && to_return[0] == '\"')
                 {
-                    return to_return.substr(1, to_return.length() - 2);
+                    const size_t closing_quote = to_return.find('\"', 1);
+                    if (closing_quote == std::string_view::npos)
+                        return to_return.substr(1, to_return.length() - 2);
+                    return to_return.substr(1, closing_quote - 1);
                 }
-                return to_return;
+                // An unquoted boundary ends where the next parameter starts
+                return to_return.substr(0, to_return.find_first_of("; \t"));
             }
 
             void parse_body(std::string_view body)
