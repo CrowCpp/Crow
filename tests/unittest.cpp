@@ -3227,6 +3227,71 @@ TEST_CASE("blueprint_catchall_oob")
     CHECK("global catchall" == res.body);
 }
 
+// Regression test for #569: Trie::find moved the blueprint index vector out
+// when it reached the end of the URL and popped an index after every child
+// it tried, even when that child had not pushed one. A 404 under a nested
+// blueprint then lost the blueprint's indices and fell back to the global
+// catchall instead of the blueprint's own.
+TEST_CASE("blueprint_catchall_after_param_routes")
+{
+    SimpleApp app;
+    Blueprint parent("parent_bp");
+    Blueprint child("child_bp");
+
+    CROW_BP_ROUTE(child, "/<int>/x")
+    ([](int) {
+        return "int";
+    });
+    CROW_BP_ROUTE(child, "/<string>/y")
+    ([](const std::string&) {
+        return "string";
+    });
+    CROW_BP_CATCHALL_ROUTE(child)
+    ([]() {
+        return response(200, "child catchall");
+    });
+
+    parent.register_blueprint(child);
+    app.register_blueprint(parent);
+
+    CROW_CATCHALL_ROUTE(app)
+    ([](crow::response& res) {
+        res.code = 404;
+        res.body = "global catchall";
+        res.end();
+    });
+
+    app.add_blueprint();
+    app.add_static_dir();
+    app.validate();
+
+    auto get = [&app](const std::string& url) {
+        request req;
+        response res;
+        req.url = url;
+        app.handle_full(req, res);
+        return res;
+    };
+
+    // "1" matches both <int> and <string>, and neither route continues with "/z".
+    auto res = get("/parent_bp/child_bp/1/z");
+    CHECK(200 == res.code);
+    CHECK("child catchall" == res.body);
+
+    // The URL ends on the <string> node, which has no rule of its own.
+    res = get("/parent_bp/child_bp/abc");
+    CHECK(200 == res.code);
+    CHECK("child catchall" == res.body);
+
+    res = get("/parent_bp/child_bp/1/x");
+    CHECK(200 == res.code);
+    CHECK("int" == res.body);
+
+    res = get("/parent_bp/child_bp/1/y");
+    CHECK(200 == res.code);
+    CHECK("string" == res.body);
+} // blueprint_catchall_after_param_routes
+
 TEST_CASE("exception_handler")
 {
     SimpleApp app;
