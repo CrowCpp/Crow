@@ -93,6 +93,14 @@ add_executable(example_file_upload example_file_upload.cpp)
 add_warnings_optimizations(example_file_upload)
 target_link_libraries(example_file_upload PUBLIC Crow::Crow)
 
+add_executable(example_body_file example_body_file.cpp)
+add_warnings_optimizations(example_body_file)
+target_link_libraries(example_body_file PUBLIC Crow::Crow)
+# example_body_file.cpp uses std::filesystem::file_size(); the example target
+# has no guarantee of inheriting C++17 from the Crow interface on every
+# toolchain, so state it directly.
+target_compile_features(example_body_file PRIVATE cxx_std_17)
+
 add_executable(example_unix_socket example_unix_socket.cpp)
 add_warnings_optimizations(example_unix_socket)
 target_link_libraries(example_unix_socket PUBLIC Crow::Crow)
