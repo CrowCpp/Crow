@@ -248,21 +248,28 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         {
             shutting_down_ = true; // Prevent the acceptor from taking new connections
 
+            // The acceptor and its timer are used by the accept loop on io_context_'s thread,
+            // so close and cancel them there, not on the calling thread (data race otherwise).
             // Explicitly close the acceptor
             // else asio will throw an exception (linux only), when trying to start server again:
             // what():  bind: Address already in use
-            if (acceptor_.raw_acceptor().is_open())
-            {
-                CROW_LOG_INFO << "Closing acceptor. " << &acceptor_;
-                error_code ec;
-                acceptor_.raw_acceptor().close(ec);
-                if (ec)
+            asio::post(io_context_, [this] {
+                if (acceptor_.raw_acceptor().is_open())
                 {
-                    CROW_LOG_WARNING << "Failed to close acceptor: " << ec.message();
+                    CROW_LOG_INFO << "Closing acceptor. " << &acceptor_;
+                    error_code ec;
+                    acceptor_.raw_acceptor().close(ec);
+                    if (ec)
+                    {
+                        CROW_LOG_WARNING << "Failed to close acceptor: " << ec.message();
+                    }
                 }
-            }
 
-            accept_timer_.cancel();
+                accept_timer_.cancel();
+
+                CROW_LOG_INFO << "Closing main IO service (" << &io_context_ << ')';
+                io_context_.stop(); // Close main io_service, after the acceptor is closed
+            });
 
             for (auto& io_context : io_context_pool_)
             {
@@ -273,8 +280,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 }
             }
 
-            CROW_LOG_INFO << "Closing main IO service (" << &io_context_ << ')';
-            io_context_.stop(); // Close main io_service
         }
 
         
