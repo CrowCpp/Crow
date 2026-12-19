@@ -117,3 +117,50 @@ TEST_CASE( "qs_scanvalue truncates and terminates a value longer than the buffer
     REQUIRE(crow::qs_scanvalue("key", "/path?key=abc", empty, 0) != nullptr);
     REQUIRE(empty[0] == 'x');
 }
+
+TEST_CASE( "query string copy assignment to itself keeps its parameters" )
+{
+    crow::query_string qs( "params?a=1&b=two" );
+    crow::query_string& same = qs;
+    qs = same;
+    REQUIRE( qs.get( "a" ) != nullptr );
+    REQUIRE( std::string( qs.get( "a" ) ) == "1" );
+    REQUIRE( qs.get( "b" ) != nullptr );
+    REQUIRE( std::string( qs.get( "b" ) ) == "two" );
+}
+
+TEST_CASE( "query string move assignment to itself keeps its parameters" )
+{
+    crow::query_string qs( "params?a=1&b=two" );
+    crow::query_string& same = qs;
+    qs = std::move( same );
+    REQUIRE( qs.get( "a" ) != nullptr );
+    REQUIRE( std::string( qs.get( "a" ) ) == "1" );
+    REQUIRE( qs.get( "b" ) != nullptr );
+    REQUIRE( std::string( qs.get( "b" ) ) == "two" );
+}
+
+TEST_CASE( "query string move assignment rebases parameters onto the new buffer" )
+{
+    SECTION( "short source fits the small string buffer" )
+    {
+        crow::query_string src( "params?a=1&b=2" );
+        crow::query_string dst( "params?x=9" );
+        dst = std::move( src );
+        REQUIRE( dst.get( "x" ) == nullptr );
+        REQUIRE( std::string( dst.get( "a" ) ) == "1" );
+        REQUIRE( std::string( dst.get( "b" ) ) == "2" );
+    }
+    SECTION( "long source needs a heap buffer" )
+    {
+        crow::query_string src( "params?alpha=one&beta=two&gamma=three&delta=four&eps=five" );
+        crow::query_string dst( "params?x=9" );
+        dst = std::move( src );
+        REQUIRE( dst.get( "x" ) == nullptr );
+        REQUIRE( std::string( dst.get( "alpha" ) ) == "one" );
+        REQUIRE( std::string( dst.get( "beta" ) ) == "two" );
+        REQUIRE( std::string( dst.get( "gamma" ) ) == "three" );
+        REQUIRE( std::string( dst.get( "delta" ) ) == "four" );
+        REQUIRE( std::string( dst.get( "eps" ) ) == "five" );
+    }
+}
