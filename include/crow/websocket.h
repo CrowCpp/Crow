@@ -151,11 +151,28 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 std::string requested_subprotocols_header = req.get_header_value("Sec-WebSocket-Protocol");
                 if (!subprotocols.empty() || !requested_subprotocols_header.empty())
                 {
-                    auto requested_subprotocols = utility::split(requested_subprotocols_header, ", ");
+                    // Sec-WebSocket-Protocol holds a comma separated list whose elements may carry
+                    // surrounding whitespace (RFC 6455 4.1, RFC 9110 5.6.1), so the delimiter is ','
+                    // on its own and every element has to be trimmed before it is compared
+                    std::vector<std::string> requested_subprotocols;
+                    for (const std::string& requested : utility::split(requested_subprotocols_header, ","))
+                    {
+                        const std::string_view trimmed = utility::trim(requested);
+                        if (!trimmed.empty())
+                            requested_subprotocols.emplace_back(trimmed);
+                    }
+
                     auto subprotocol = utility::find_first_of(subprotocols.begin(), subprotocols.end(), requested_subprotocols.begin(), requested_subprotocols.end());
                     if (subprotocol != subprotocols.end())
                     {
                         conn->subprotocol_ = *subprotocol;
+                    }
+                    else if (!subprotocols.empty())
+                    {
+                        // the route only speaks the subprotocols it listed and the client asked for
+                        // none of them, so the handshake is refused instead of being completed
+                        conn->adaptor_.close();
+                        return;
                     }
                 }
 
