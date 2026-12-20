@@ -45,3 +45,30 @@ TEST_CASE("simple_response")
     CHECK(500 == response(500, "html", "Internal Error?").code);
     CHECK("text/css" == response(500, "css", "Internal Error?").get_header_value("Content-Type"));
 }
+
+// Regression test for #848: moving a response dropped the compressed and manual_length_header
+// flags, so a handler that returned a response by value lost them.
+TEST_CASE("response_move_keeps_flags")
+{
+    response original("text");
+#ifdef CROW_ENABLE_COMPRESSION
+    original.compressed = false;
+#endif
+    original.manual_length_header = true;
+
+    response constructed(std::move(original));
+#ifdef CROW_ENABLE_COMPRESSION
+    CHECK_FALSE(constructed.compressed);
+#endif
+    CHECK(constructed.manual_length_header);
+
+    response assigned;
+    assigned.skip_body = true;
+    assigned = std::move(constructed);
+#ifdef CROW_ENABLE_COMPRESSION
+    CHECK_FALSE(assigned.compressed);
+#endif
+    CHECK(assigned.manual_length_header);
+    // skip_body marks a HEAD request and stays with the response it was set on.
+    CHECK(assigned.skip_body);
+} // response_move_keeps_flags

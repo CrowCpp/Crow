@@ -115,7 +115,7 @@ TEST_CASE("Rule")
         r.validate();
         FAIL_CHECK("empty handler should fail to validate");
     }
-    catch (runtime_error& e)
+    catch (runtime_error& /*e*/)
     {
     }
 
@@ -150,6 +150,42 @@ TEST_CASE("Rule")
     r.handle(req, res, routing_params());
     CHECK(2 == x);
 } // Rule
+
+TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
+{
+    // Minimal handler satisfying the HTTPParser Handler interface.
+    struct Handler
+    {
+        void handle_url() {}
+        void handle_header() {}
+        void handle() {}
+    };
+
+    const std::string head = "GET /searchpath";
+    const std::string tail = "?q=secret HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    // Baseline: the whole request in one feed() leaves req.url query-free.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string whole = head + tail;
+        CHECK(parser.feed(whole.data(), static_cast<int>(whole.size())));
+        CHECK(parser.req.url == "/searchpath");
+    }
+
+    // The same bytes, split so the '?' arrives in a later read, must parse
+    // identically. Before the fix req.url kept the whole "?q=secret".
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        CHECK(parser.feed(head.data(), static_cast<int>(head.size())));
+        CHECK(parser.feed(tail.data(), static_cast<int>(tail.size())));
+        CHECK(parser.req.url == "/searchpath");
+        CHECK(parser.req.raw_url == "/searchpath?q=secret");
+        const char* q = parser.req.url_params.get("q");
+        CHECK((q != nullptr && std::string(q) == "secret"));
+    }
+} // QueryStringKeptOutOfUrlAcrossReads
 
 TEST_CASE("ParameterTagging")
 {
@@ -656,6 +692,71 @@ TEST_CASE("server_invalid_ip_address")
     // we should run into a timeout as the server will not started
     CHECK(state==cv_status::timeout);
 } // server_invalid_ip_address
+
+TEST_CASE("server_port_in_use")
+{
+    // Collects the log lines that the server thread writes.
+    class LogCapture : public crow::ILogHandler
+    {
+    public:
+        void log(const std::string& message, crow::LogLevel /*level*/) override
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            lines_.push_back(message);
+        }
+
+        std::vector<std::string> lines()
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return lines_;
+        }
+
+    private:
+        std::mutex mutex_;
+        std::vector<std::string> lines_;
+    };
+
+    // Hold a loopback port without SO_REUSEADDR, which would let Windows bind Crow to it too.
+    asio::io_context ic;
+    asio::ip::tcp::acceptor holder(ic);
+    holder.open(asio::ip::tcp::v4());
+    holder.bind(asio::ip::tcp::endpoint(asio::ip::make_address(LOCALHOST_ADDRESS), 0));
+    holder.listen();
+    const uint16_t port = holder.local_endpoint().port();
+
+    // Other tests change the global log level, and the error lines must reach the capture.
+    const crow::LogLevel saved_level = crow::logger::get_current_log_level();
+    crow::logger::setLogLevel(crow::LogLevel::Error);
+    LogCapture capture;
+    crow::logger::setHandler(&capture);
+
+    SimpleApp app;
+    CROW_ROUTE(app, "/")
+    ([] {
+        return "A";
+    });
+    auto server = app.bindaddr(LOCALHOST_ADDRESS).port(port).run_async();
+    // A bind that unexpectedly succeeds would make run() block forever.
+    if (server.wait_for(chrono::seconds(10)) != future_status::ready)
+        app.stop();
+    CHECK_NOTHROW(server.get());
+
+    // The logger has no getter for its handler, so the default output is restored with one that outlives the test.
+    static crow::CerrLogHandler cerr_handler;
+    crow::logger::setHandler(&cerr_handler);
+    crow::logger::setLogLevel(saved_level);
+
+    CHECK_FALSE(app.is_bound());
+    const std::string expected = "Failed to bind to " LOCALHOST_ADDRESS ":" + std::to_string(port) + " - ";
+    const auto lines = capture.lines();
+    const auto line = std::find_if(lines.begin(), lines.end(), [](const std::string& l) {
+        return l.rfind("Failed to bind to ", 0) == 0;
+    });
+    REQUIRE(line != lines.end());
+    CHECK_THAT(*line, Catch::Matchers::StartsWith(expected));
+    // The bind error follows the endpoint.
+    CHECK(line->size() > expected.size());
+} // server_port_in_use
 
 
 TEST_CASE("server_dynamic_port_allocation")
@@ -1266,6 +1367,24 @@ TEST_CASE("middleware_cors")
         .ignore();
     // clang-format on
 
+    Blueprint bp_origin("bp-origin");
+    Blueprint bp_nocors("bp-nocors");
+    cors.blueprint(bp_origin).origin("bp.test");
+    cors.blueprint(bp_nocors).ignore();
+
+    CROW_BP_ROUTE(bp_origin, "/path")
+    ([&](const request&) {
+        return "-";
+    });
+
+    CROW_BP_ROUTE(bp_nocors, "/path")
+    ([&](const request&) {
+        return "-";
+    });
+
+    app.register_blueprint(bp_origin);
+    app.register_blueprint(bp_nocors);
+
     CROW_ROUTE(app, "/")
     ([&](const request&) {
         return "-";
@@ -1298,23 +1417,39 @@ TEST_CASE("middleware_cors")
     const auto port = 33333;
     auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(port).run_async();
     app.wait_for_server_start();
+
+    // the response may arrive in several segments, so read the whole header block
+    auto request_headers = [&](const std::string& msg) {
+        HttpClient c(LOCALHOST_ADDRESS, port);
+        c.send(msg);
+        std::string headers;
+        while (headers.find("\r\n\r\n") == std::string::npos)
+            headers += c.receive();
+        return headers;
+    };
+
     auto resp = HttpClient::request(LOCALHOST_ADDRESS, port,
                                     "OPTIONS / HTTP/1.1\r\n\r\n");
 
     CHECK(resp.find("Access-Control-Allow-Origin: *") != std::string::npos);
 
-    resp = HttpClient::request(LOCALHOST_ADDRESS, port,
-                               "GET /\r\n\r\n");
+    resp = request_headers("GET /\r\n\r\n");
     CHECK(resp.find("Access-Control-Allow-Origin: *") != std::string::npos);
+    CHECK(resp.find("Vary: Origin") == std::string::npos);
 
-    resp = HttpClient::request(LOCALHOST_ADDRESS, port,
-                               "GET /origin\r\n\r\n");
+    resp = request_headers("GET /origin\r\n\r\n");
     CHECK(resp.find("Access-Control-Allow-Origin: test.test") != std::string::npos);
+    CHECK(resp.find("Vary: Origin") == std::string::npos);
 
-    resp = HttpClient::request(LOCALHOST_ADDRESS, port,
-                               "GET /auth-origin\r\nOrigin: test-client\r\n\r\n");
+    resp = request_headers("GET /auth-origin\r\nOrigin: test-client\r\n\r\n");
     CHECK(resp.find("Access-Control-Allow-Origin: test-client") != std::string::npos);
     CHECK(resp.find("Access-Control-Allow-Credentials: true") != std::string::npos);
+    CHECK(resp.find("Vary: Origin") != std::string::npos);
+
+    // the reflected origin depends on the request, even when no Origin was sent
+    resp = request_headers("GET /auth-origin\r\n\r\n");
+    CHECK(resp.find("Access-Control-Allow-Origin:") == std::string::npos);
+    CHECK(resp.find("Vary: Origin") != std::string::npos);
 
     resp = HttpClient::request(LOCALHOST_ADDRESS, port,
                                "OPTIONS /auth-origin HTTP/1.1\r\n\r\n");
@@ -1328,6 +1463,12 @@ TEST_CASE("middleware_cors")
     resp = HttpClient::request(LOCALHOST_ADDRESS, port,
                                "GET /nocors/path\r\n\r\n");
 
+    CHECK(resp.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+    resp = request_headers("GET /bp-origin/path\r\n\r\n");
+    CHECK(resp.find("Access-Control-Allow-Origin: bp.test") != std::string::npos);
+
+    resp = request_headers("GET /bp-nocors/path\r\n\r\n");
     CHECK(resp.find("Access-Control-Allow-Origin:") == std::string::npos);
 
     app.stop();
@@ -1455,6 +1596,102 @@ TEST_CASE("middleware_session")
 
     app.stop();
 } // middleware_session
+
+TEST_CASE("session_contains_locks_session")
+{
+    static char buf[5012];
+
+    using Session = SessionMiddleware<InMemoryStore>;
+
+    App<crow::CookieParser, Session> app{
+      Session{InMemoryStore{}}};
+
+    std::atomic<bool> holding{false};
+    std::atomic<bool> contains_returned{false};
+    std::atomic<bool> contains_returned_while_held{false};
+
+    CROW_ROUTE(app, "/set")
+    ([&](const request& req) {
+        auto& session = app.get_context<Session>(req);
+        session.set("key", "value");
+        return "ok";
+    });
+
+    // holds the session lock, then waits for the concurrent /contains request
+    CROW_ROUTE(app, "/hold")
+    ([&](const request& req) {
+        auto& session = app.get_context<Session>(req);
+        session.mutex().lock();
+        holding = true;
+        for (int i = 0; i < 200 && !contains_returned; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        contains_returned_while_held = contains_returned.load();
+        session.mutex().unlock();
+        return "held";
+    });
+
+    CROW_ROUTE(app, "/contains")
+    ([&](const request& req) {
+        auto& session = app.get_context<Session>(req);
+        session.contains("key");
+        contains_returned = true;
+        return "checked";
+    });
+
+    auto _ = app.concurrency(4).bindaddr(LOCALHOST_ADDRESS).port(45453).run_async();
+
+    app.wait_for_server_start();
+    asio::io_context ic;
+
+    auto connect = [&](asio::ip::tcp::socket& c) {
+        c.connect(asio::ip::tcp::endpoint(
+          asio::ip::make_address(LOCALHOST_ADDRESS), 45453));
+    };
+
+    std::string cookie = "Cookie: session=";
+
+    // create the session and keep its id, so that both requests below share
+    // the same CachedSession
+    {
+        asio::ip::tcp::socket c(ic);
+        connect(c);
+        c.send(asio::buffer("GET /set\r\n" + cookie + "\r\n\r\n"));
+        c.receive(asio::buffer(buf, 2048));
+        c.close();
+        std::string res(buf);
+
+        const std::regex cookiev_regex("Cookie:\\ssession=(.*?);", std::regex::icase);
+        auto istart = std::sregex_token_iterator(res.begin(), res.end(), cookiev_regex, 1);
+        auto iend = std::sregex_token_iterator();
+        REQUIRE(istart != iend);
+        cookie.append(istart->str());
+        cookie.push_back(';');
+    }
+
+    {
+        asio::ip::tcp::socket c_hold(ic);
+        connect(c_hold);
+        c_hold.send(asio::buffer("GET /hold\r\n" + cookie + "\r\n\r\n"));
+
+        while (!holding)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        asio::ip::tcp::socket c_contains(ic);
+        connect(c_contains);
+        c_contains.send(asio::buffer("GET /contains\r\n" + cookie + "\r\n\r\n"));
+        c_contains.receive(asio::buffer(buf, 2048));
+        c_contains.close();
+
+        c_hold.receive(asio::buffer(buf, 2048));
+        c_hold.close();
+    }
+
+    // contains() reads the same map that set() writes, so it must wait for the
+    // session lock instead of returning while another request holds it
+    CHECK(contains_returned_while_held == false);
+
+    app.stop();
+} // session_contains_locks_session
 
 
 TEST_CASE("bug_quick_repeated_request")
@@ -2079,6 +2316,75 @@ TEST_CASE("send_file")
     }
 } // send_file
 
+TEST_CASE("head_response_has_no_body")
+{
+    struct stat statbuf_cat;
+    stat("tests/img/cat.jpg", &statbuf_cat);
+
+    SimpleApp app;
+
+    CROW_STATIC_FILE(app, "/jpg", "tests/img/cat.jpg");
+
+    CROW_ROUTE(app, "/error404")
+    ([](const request&, response& res) {
+        res.code = 404;
+        res.end();
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+
+    asio::io_context is;
+
+    auto make_request = [&](const std::string& rq) {
+        asio::ip::tcp::socket c(is);
+        c.connect(asio::ip::tcp::endpoint(
+          asio::ip::make_address(LOCALHOST_ADDRESS), 45451));
+        c.send(asio::buffer(rq));
+        std::string fullString{};
+        asio_error_code error;
+        char buffer[1024];
+        while (true)
+        {
+            size_t len = c.read_some(asio::buffer(buffer), error);
+
+            if (error == asio::error::eof)
+            {
+                break;
+            }
+            else if (error)
+            {
+                throw system_error(error);
+            }
+
+            fullString.append(buffer, len);
+        }
+        c.close();
+        return fullString;
+    };
+
+    // a HEAD response for a static file must send the file's Content-Length
+    // without the file content following the header block
+    {
+        auto res = make_request("HEAD /jpg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const size_t header_end = res.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(res.find("Content-Length: " + to_string(statbuf_cat.st_size)) != std::string::npos);
+        CHECK(res.substr(header_end + 4).empty());
+    }
+
+    // a HEAD error response must not carry the default error body
+    {
+        auto res = make_request("HEAD /error404 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const size_t header_end = res.find("\r\n\r\n");
+        REQUIRE(header_end != std::string::npos);
+        CHECK(res.find("HTTP/1.1 404 Not Found") == 0);
+        CHECK(res.substr(header_end + 4).empty());
+    }
+
+    app.stop();
+} // head_response_has_no_body
+
 TEST_CASE("stream_response")
 {
     SimpleApp app;
@@ -2109,7 +2415,7 @@ TEST_CASE("stream_response")
         std::string sendmsg;
 
         //Total bytes received
-        unsigned int received = 0;
+        size_t received = 0;
         sendmsg = "GET /test HTTP/1.0\r\n\r\n";
         {
             asio::streambuf b;
@@ -2364,6 +2670,85 @@ TEST_CASE("zlib_compression")
     app_deflate.stop();
     app_gzip.stop();
 } // zlib_compression
+
+// Regression test: response::compressed = false applies to one response only. It was never reset,
+// so on a keep-alive connection every later response was sent uncompressed too.
+TEST_CASE("keepalive_compressed_flag_applies_to_one_response")
+{
+    SimpleApp app;
+
+    const std::string text(512, 'a');
+
+    CROW_ROUTE(app, "/plain")
+    ([&](const request&, response& res) {
+        res.compressed = false;
+        res.body = text;
+        res.end();
+    });
+
+    CROW_ROUTE(app, "/compress")
+    ([&]() {
+        return text;
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).use_compression(compression::algorithm::GZIP).run_async();
+    app.wait_for_server_start();
+
+    HttpClient c(LOCALHOST_ADDRESS, 45451);
+
+    c.send("GET /plain HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+    auto resp1 = c.receive();
+    CHECK(resp1.find("HTTP/1.1 200 OK") == 0);
+    CHECK(resp1.find("Content-Encoding") == std::string::npos);
+
+    c.send("GET /compress HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+    auto resp2 = c.receive();
+    CHECK(resp2.find("HTTP/1.1 200 OK") == 0);
+    CHECK(resp2.find("Content-Encoding: gzip") != std::string::npos);
+
+    app.stop();
+} // keepalive_compressed_flag_applies_to_one_response
+
+// Regression test for #848: compressed = false was lost when the handler returned the response by value.
+TEST_CASE("compressed_flag_kept_on_returned_response")
+{
+    SimpleApp app;
+
+    const std::string text(512, 'a');
+
+    CROW_ROUTE(app, "/plain")
+    ([&]() {
+        response res(text);
+        res.compressed = false;
+        return res;
+    });
+
+    CROW_ROUTE(app, "/compress")
+    ([&]() {
+        return response(text);
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).use_compression(compression::algorithm::GZIP).run_async();
+    app.wait_for_server_start();
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /plain HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+        auto resp = c.receive();
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Encoding") == std::string::npos);
+    }
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /compress HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+        auto resp = c.receive();
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Encoding: gzip") != std::string::npos);
+    }
+
+    app.stop();
+} // compressed_flag_kept_on_returned_response
 #endif
 
 TEST_CASE("catchall")
@@ -2527,6 +2912,156 @@ TEST_CASE("catchall_keepalive_return_value_handler")
     app.stop();
 } // catchall_keepalive_return_value_handler
 
+// Regression test: a request completed before it is routed (HEAD to an unknown route, OPTIONS)
+// still runs the after_handle of the global middlewares. The middleware context was only created
+// in Connection::handle(), so on a keep-alive connection these after handlers ran on the previous
+// request's context, and the CookieParser sent the cookie set for the previous request again.
+TEST_CASE("keepalive_early_completed_request_gets_fresh_middleware_context")
+{
+    App<CookieParser> app;
+
+    CROW_ROUTE(app, "/login")
+    ([&](const request& req) {
+        auto& ctx = app.get_context<CookieParser>(req);
+        ctx.set_cookie("session", "set-for-login-only");
+        return "ok";
+    });
+
+    CROW_ROUTE(app, "/")
+    ([] {
+        return "root";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+
+    auto second_response_after_login = [](const std::string& second) {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+
+        c.send("GET /login HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        auto resp1 = c.receive();
+        CHECK(resp1.find("Set-Cookie: session=set-for-login-only") != std::string::npos);
+
+        c.send(second);
+        return c.receive();
+    };
+
+    {
+        auto resp = second_response_after_login("HEAD /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(resp.find("HTTP/1.1 404 Not Found") == 0);
+        CHECK(resp.find("Set-Cookie") == std::string::npos);
+    }
+
+    {
+        auto resp = second_response_after_login("OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+#ifdef CROW_RETURNS_OK_ON_HTTP_OPTIONS_REQUEST
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+#else
+        CHECK(resp.find("HTTP/1.1 204 No Content") == 0);
+#endif
+        CHECK(resp.find("Allow: ") != std::string::npos);
+        CHECK(resp.find("Set-Cookie") == std::string::npos);
+    }
+
+    app.stop();
+} // keepalive_early_completed_request_gets_fresh_middleware_context
+
+// Regression test: the HEAD flags of a response (skip_body, manual_length_header) were only reset
+// when the response was ended through the router's completion handler. A HEAD request answered
+// otherwise (by a global middleware's before_handle, or the 400 for a missing Host header) left
+// them set, and the next response on the keep-alive connection was sent without its body.
+TEST_CASE("keepalive_head_response_does_not_drop_next_body")
+{
+    struct DenyMiddleware
+    {
+        struct context
+        {};
+
+        void before_handle(request& req, response& res, context&)
+        {
+            if (req.get_header_value("X-Deny") == "1")
+            {
+                res.code = 403;
+                res.end();
+            }
+        }
+
+        void after_handle(request&, response&, context&)
+        {}
+    };
+
+    App<DenyMiddleware> app;
+
+    CROW_ROUTE(app, "/")
+    ([] {
+        return "root";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+
+    auto get_after_head = [](const std::string& head, const std::string& expected_status) {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+
+        c.send(head);
+        auto resp1 = c.receive();
+        CHECK(resp1.find(expected_status) == 0);
+
+        c.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        return c.receive();
+    };
+
+    {
+        auto resp = get_after_head("HEAD / HTTP/1.1\r\nHost: localhost\r\nX-Deny: 1\r\n\r\n", "HTTP/1.1 403 Forbidden");
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Length: 4\r\n") != std::string::npos);
+        CHECK(resp.substr(resp.find("\r\n\r\n") + 4) == "root");
+    }
+
+    {
+        auto resp = get_after_head("HEAD / HTTP/1.1\r\n\r\n", "HTTP/1.1 400 Bad Request");
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Length: 4\r\n") != std::string::npos);
+        CHECK(resp.substr(resp.find("\r\n\r\n") + 4) == "root");
+    }
+
+    app.stop();
+} // keepalive_head_response_does_not_drop_next_body
+
+// Regression test: Connection::handle() added a "connection: Keep-Alive" header to the response
+// after the handler returned. A handler that ends the response right away has already sent and
+// cleared it by then, so the header was left on the next response of the connection, even on one
+// the connection is closed after (an HTTP/1.0 request without keep-alive). The response writer
+// adds the header itself, once, when the request keeps the connection alive.
+TEST_CASE("keepalive_header_does_not_leak_into_next_response")
+{
+    SimpleApp app;
+
+    CROW_ROUTE(app, "/")
+    ([](const request&, response& res) {
+        res.body = "root";
+        res.end();
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+
+    HttpClient c(LOCALHOST_ADDRESS, 45451);
+
+    c.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    auto resp1 = c.receive();
+    CHECK(resp1.find("HTTP/1.1 200 OK") == 0);
+    CHECK(resp1.find("\r\nConnection: Keep-Alive\r\n") != std::string::npos);
+    CHECK(resp1.find("Keep-Alive") == resp1.rfind("Keep-Alive"));
+
+    c.send("GET / HTTP/1.0\r\n\r\n");
+    auto resp2 = c.receive();
+    CHECK(resp2.find("HTTP/1.1 200 OK") == 0);
+    CHECK(resp2.find("Keep-Alive") == std::string::npos);
+
+    app.stop();
+} // keepalive_header_does_not_leak_into_next_response
+
 TEST_CASE("blueprint")
 {
     SimpleApp app;
@@ -2644,6 +3179,54 @@ TEST_CASE("blueprint")
     }
 } // blueprint
 
+// Regression test for an out-of-bounds read in Router::get_found_bp.
+// When a parent blueprint registers no route of its own (as happens when
+// static-directory routes are not added, e.g. under CROW_DISABLE_STATIC_DIR),
+// no trie node carries the parent's own index, so a 404 under one of its child
+// blueprints leaves the child's parent-relative index as the first entry of
+// found.blueprint_indices. get_found_bp indexed the router's top-level
+// blueprint vector with that value without a bounds check, reading past the
+// end when the index exceeded the number of top-level blueprints.
+TEST_CASE("blueprint_catchall_oob")
+{
+    SimpleApp app;
+    Blueprint parent("parent_bp");
+    Blueprint child_a("child_a");
+    Blueprint child_b("child_b");
+
+    CROW_BP_ROUTE(child_a, "/ping")
+    ([]() {
+        return "a";
+    });
+    CROW_BP_ROUTE(child_b, "/ping")
+    ([]() {
+        return "b";
+    });
+
+    parent.register_blueprint(child_a); // index 0 within parent
+    parent.register_blueprint(child_b); // index 1 within parent
+    app.register_blueprint(parent);     // single top-level blueprint
+
+    CROW_CATCHALL_ROUTE(app)
+    ([](crow::response& res) {
+        res.code = 404;
+        res.body = "global catchall";
+        res.end();
+    });
+
+    // Deliberately skip add_blueprint()/add_static_dir() so the parent has no
+    // route of its own, matching the CROW_DISABLE_STATIC_DIR code path.
+    app.validate();
+
+    request req;
+    response res;
+    req.url = "/parent_bp/child_b/nope";
+    app.handle_full(req, res);
+
+    CHECK(404 == res.code);
+    CHECK("global catchall" == res.body);
+}
+
 TEST_CASE("exception_handler")
 {
     SimpleApp app;
@@ -2760,6 +3343,105 @@ TEST_CASE("remote_port")
     CHECK(reported_port == client_port);
 
 } // remote_port
+
+TEST_CASE("remote_address_of_unconnected_socket")
+{
+    // Once the peer resets the connection, getpeername fails with ENOTCONN (issue #791).
+    asio::io_context ic;
+    SocketAdaptor adaptor(ic, nullptr);
+    adaptor.raw_socket().open(asio::ip::tcp::v4());
+
+    std::string address = "unset";
+    CHECK_NOTHROW(address = adaptor.address());
+    CHECK(address.empty());
+    CHECK(adaptor.remote_port() == 0);
+} // remote_address_of_unconnected_socket
+
+TEST_CASE("reset_connections_do_not_crash_workers")
+{
+    // Counts the "Worker Crash" lines that an exception escaping a handler produces.
+    class CrashCounter : public crow::ILogHandler
+    {
+    public:
+        void log(const std::string& message, crow::LogLevel /*level*/) override
+        {
+            if (message.find("Worker Crash") != std::string::npos)
+                crashes_++;
+        }
+
+        int crashes() const { return crashes_; }
+
+    private:
+        std::atomic<int> crashes_{0};
+    };
+
+    const crow::LogLevel saved_level = crow::logger::get_current_log_level();
+    crow::logger::setLogLevel(crow::LogLevel::Error);
+    CrashCounter counter;
+    crow::logger::setHandler(&counter);
+
+    SimpleApp app;
+    CROW_ROUTE(app, "/")
+    ([] {
+        return "A";
+    });
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    // Send a request and reset the connection at once, so the server often handles the
+    // request after the socket is gone (issue #791).
+    asio::io_context ic;
+    const asio::ip::tcp::endpoint endpoint(asio::ip::make_address(LOCALHOST_ADDRESS), app.port());
+    const std::string request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for (int i = 0; i < 2000; i++)
+    {
+        asio::ip::tcp::socket c(ic);
+        c.connect(endpoint);
+        c.set_option(asio::socket_base::linger(true, 0));
+        asio::write(c, asio::buffer(request));
+        c.close();
+    }
+
+    // The server still answers a well-behaved client.
+    HttpClient client(LOCALHOST_ADDRESS, app.port());
+    client.send("GET / HTTP/1.0\r\n\r\n");
+    const std::string response = client.receive();
+    app.stop();
+
+    static crow::CerrLogHandler cerr_handler;
+    crow::logger::setHandler(&cerr_handler);
+    crow::logger::setLogLevel(saved_level);
+
+    CHECK(response.find("200 OK") != std::string::npos);
+    CHECK(counter.crashes() == 0);
+} // reset_connections_do_not_crash_workers
+
+TEST_CASE("response_ended_after_handler_returned")
+{
+    // The handler returns without ending the response, and the response is ended
+    // later on the connection's io_context, as in a long poll (issue #1311).
+    SimpleApp app;
+    CROW_ROUTE(app, "/")
+    ([](const crow::request& req, crow::response& res) {
+        asio::post(*req.io_context, [&res] {
+            res.end("ended later");
+        });
+    });
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    // HTTP/1.1 keeps the connection open after the response, HTTP/1.0 closes it.
+    for (const std::string request : {"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                                      "GET / HTTP/1.0\r\n\r\n"})
+    {
+        HttpClient client(LOCALHOST_ADDRESS, app.port());
+        client.send(request);
+        const std::string response = client.receive();
+        CHECK(response.find("200 OK") != std::string::npos);
+        CHECK(response.find("ended later") != std::string::npos);
+    }
+    app.stop();
+} // response_ended_after_handler_returned
 
 TEST_CASE("timeout")
 {
@@ -2926,6 +3608,120 @@ TEST_CASE("http2_upgrade_is_ignored")
     app.stop();
 }
 
+TEST_CASE("chunk_extension_rejects_bare_lf")
+{
+    static char buf[5012];
+
+    SimpleApp app;
+    std::atomic<int> smuggled_hits{0};
+    CROW_ROUTE(app, "/echo").methods("POST"_method)([](crow::request const& req) {
+        return req.body;
+    });
+    CROW_ROUTE(app, "/smuggled")
+    ([&] {
+        smuggled_hits++;
+        return "smuggled";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+
+    app.wait_for_server_start();
+    asio::io_context ic;
+
+    auto make_request = [&](const std::string& rq) {
+        asio::ip::tcp::socket c(ic);
+        c.connect(asio::ip::tcp::endpoint(
+          asio::ip::make_address(LOCALHOST_ADDRESS), 45451));
+        c.send(asio::buffer(rq));
+        std::string res;
+        asio_error_code ec;
+        size_t n = c.receive(asio::buffer(buf, 2048), 0, ec);
+        res.assign(buf, n);
+        c.close();
+        return res;
+    };
+
+    // Well-formed chunk extensions are still accepted
+    auto res = make_request(
+      "POST /echo HTTP/1.1\r\n"
+      "host: " LOCALHOST_ADDRESS ":45451\r\n"
+      "transfer-encoding: chunked\r\n"
+      "\r\n"
+      "5;name=\"va lue\"\r\n"
+      "hello\r\n"
+      "0\r\n"
+      "\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(res.find("hello") != std::string::npos);
+
+    // A peer that ends the chunk line at the bare LF sees chunk "xx" followed by
+    // a 0x28 byte chunk carrying the GET, so it must not reach the router.
+    res = make_request(
+      "POST /echo HTTP/1.1\r\n"
+      "host: " LOCALHOST_ADDRESS ":45451\r\n"
+      "transfer-encoding: chunked\r\n"
+      "\r\n"
+      "2;\nxx\r\n"
+      "28\r\n"
+      "0\r\n"
+      "\r\n"
+      "GET /smuggled HTTP/1.1\r\n"
+      "host: a\r\n"
+      "\r\n"
+      "\r\n"
+      "0\r\n"
+      "\r\n");
+    CHECK(res.find("200 OK") == std::string::npos);
+    CHECK(smuggled_hits == 0);
+
+    app.stop();
+}
+
+TEST_CASE("duplicate_host_header_is_rejected")
+{
+    SimpleApp app;
+    std::atomic<int> handler_hits{0};
+    CROW_ROUTE(app, "/")
+    ([&] {
+        handler_hits++;
+        return "A";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+
+    app.wait_for_server_start();
+
+    // Two Host headers leave the authority ambiguous, so the request must not reach the router.
+    auto res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                                   "GET / HTTP/1.1\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    // Header names are case-insensitive, so this is the same duplicate.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.1\r\nhost: first.example\r\nHOST: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    // A missing Host header is rejected by the same check.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451, "GET / HTTP/1.1\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    CHECK(handler_hits == 0);
+
+    // A single Host header is still served.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.1\r\nhost: first.example\r\n\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(handler_hits == 1);
+
+    // The requirement is HTTP/1.1 only, so an HTTP/1.0 request is left alone.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.0\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(handler_hits == 2);
+
+    app.stop();
+}
+
 TEST_CASE("unix_socket")
 {
     static char buf[2048];
@@ -2937,7 +3733,7 @@ TEST_CASE("unix_socket")
     });
 
     constexpr const char* socket_path = "unittest.sock";
-    unlink(socket_path);
+    std::remove(socket_path);
     auto _ = app.local_socket_path(socket_path).run_async();
     app.wait_for_server_start();
 
@@ -3335,10 +4131,96 @@ TEST_CASE("Global middleware rejection ignored during WebSocket upgrade")
     // an authorized request to websocket url shall return status 101
     // and shall call on_open of websocket
     CHECK(authorized_resp.find("HTTP/1.1 101 Switching Protocols") != std::string::npos);
+    // the 101 is sent before on_open is called, so the client can read it first
+    for (int i = 0; i < 100 && !websocket_open_called; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(websocket_open_called == true);
 
     app.stop();
 }
+
+// Regression test: the global middlewares' before_handle ran for an upgrade request, but their
+// after_handle did not, so a middleware releasing per-request state there (the SessionMiddleware
+// unpinning the session from its cache) never did. When the route did not accept the upgrade,
+// the router's answer (404 here) was not sent either.
+TEST_CASE("upgrade_request_runs_after_handle_of_global_middlewares")
+{
+    static std::atomic<int> before_count{0};
+    static std::atomic<int> after_count{0};
+    before_count = 0;
+    after_count = 0;
+
+    struct CountingMiddleware
+    {
+        struct context
+        {};
+
+        void before_handle(crow::request&, crow::response&, context&)
+        {
+            before_count++;
+        }
+
+        void after_handle(crow::request&, crow::response&, context&)
+        {
+            after_count++;
+        }
+    };
+
+    crow::App<CountingMiddleware> app;
+
+    CROW_ROUTE(app, "/")
+    ([] {
+        return "root";
+    });
+
+    CROW_WEBSOCKET_ROUTE(app, "/ws")
+      .onopen([](crow::websocket::connection&) {});
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+
+    const std::string upgrade_headers =
+      "Host: localhost\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n"
+      "\r\n";
+
+    {
+        // "/" is no websocket route: the router answers the upgrade with a 404
+        std::string resp;
+        try
+        {
+            resp = HttpClient::request(LOCALHOST_ADDRESS, 45451, "GET / HTTP/1.1\r\n" + upgrade_headers);
+        }
+        catch (const std::exception&)
+        {
+            // the connection was closed without a response
+        }
+        CHECK(resp.find("HTTP/1.1 404 Not Found") == 0);
+        CHECK(resp.find("Keep-Alive") == std::string::npos);
+        CHECK(before_count == 1);
+        CHECK(after_count == 1);
+    }
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /ws HTTP/1.1\r\n" + upgrade_headers);
+        CHECK(c.receive().find("HTTP/1.1 101 Switching Protocols") == 0);
+
+        // the pong is read after the upgrade request was handled
+        const char ping[] = "\x89\x80\x00\x00\x00\x00";
+        c.send(ping, 6);
+        auto pong = c.receive();
+        REQUIRE(pong.size() >= 2);
+        CHECK((int)(unsigned char)pong[0] == 0x8A);
+        CHECK(before_count == 2);
+        CHECK(after_count == 2);
+    }
+
+    app.stop();
+} // upgrade_request_runs_after_handle_of_global_middlewares
 
 TEST_CASE("stack overflow due to deeply nested json input")
 {
@@ -3473,6 +4355,58 @@ TEST_CASE("crow_filestore_boundary_e2e")
 
     REQUIRE_FALSE(confirmed);
     app.stop();
+}
+
+TEST_CASE("crow_filestore_rejects_expired_session")
+{
+    const fs::path store = fs::current_path() / "filestore_expired_session";
+    fs::remove_all(store);
+    fs::create_directories(store);
+
+    crow::FileStore file_store{store.string(), 0};
+    for (const char* id : {"expired_a", "expired_b", "expired_c", "expired_d"})
+    {
+        crow::session::CachedSession cn;
+        cn.session_id = id;
+        cn.requested_refresh = true;
+        cn.dirty.insert("role");
+        cn.entries["role"].set(std::string("admin"));
+        file_store.save(cn);
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    // each load only evicts a few expired sessions, the rest must still be rejected
+    for (const char* id : {"expired_a", "expired_b", "expired_c", "expired_d"})
+    {
+        CHECK_FALSE(file_store.contains(id));
+    }
+    fs::remove_all(store);
+}
+      
+TEST_CASE("crow_filestore_persisted_expiration")
+{
+    const fs::path store = fs::current_path() / "filestore_persisted_expiration";
+    fs::remove_all(store);
+    fs::create_directories(store);
+
+    // .expirations is read back after a restart (possibly after a reboot),
+    // so the stored times must be wall-clock times
+    const uint64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    std::ofstream(store / "expired.json") << "{}";
+    std::ofstream(store / "valid.json") << "{}";
+    std::ofstream(store / ".expirations") << "expired " << (now - 60) << "\n"
+                                          << "valid " << (now + 3600) << "\n";
+
+    {
+        crow::FileStore fs_store{store.string()};
+        CHECK_FALSE(fs_store.contains("expired"));
+        CHECK(fs_store.contains("valid"));
+    }
+
+    fs::remove_all(store);
 }
 
 TEST_CASE("Trailing-slash redirects")

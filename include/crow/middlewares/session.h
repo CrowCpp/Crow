@@ -148,6 +148,14 @@ namespace crow
                 return queue_.begin()->first;
             }
 
+            /// Get expiration time of key, or the maximum value if it is not tracked
+            uint64_t get(const std::string& key) const
+            {
+                auto it = times_.find(key);
+                if (it == times_.end()) return std::numeric_limits<uint64_t>::max();
+                return it->second;
+            }
+
             std::string pop_first()
             {
                 auto it = times_.find(queue_.begin()->second);
@@ -238,6 +246,8 @@ namespace crow
             bool contains(const std::string& key)
             {
                 if (!node) return false;
+                rc_lock l(node->mutex);
+
                 return node->entries.find(key) != node->entries.end();
             }
 
@@ -551,6 +561,14 @@ namespace crow
 
         bool contains(const std::string& key)
         {
+            // handle_expired() only evicts a few entries per load, so check this key explicitly
+            if (chrono_time() > expirations_.get(key))
+            {
+                expirations_.remove(key);
+                evict(key);
+                return false;
+            }
+
             std::ifstream file(get_filename(key));
             return file.good();
         }
@@ -560,10 +578,11 @@ namespace crow
             std::remove(get_filename(key).c_str());
         }
 
+        // expirations are persisted across restarts, so they need a clock with a fixed epoch
         uint64_t chrono_time() const
         {
             return std::chrono::duration_cast<std::chrono::seconds>(
-                     std::chrono::steady_clock::now().time_since_epoch())
+                     std::chrono::system_clock::now().time_since_epoch())
               .count();
         }
 

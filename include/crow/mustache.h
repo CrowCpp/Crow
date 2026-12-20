@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include <cmath>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -177,8 +178,8 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 static json::wvalue empty_str;
                 empty_str = "";
 
-                int dotPosition = name.find(".");
-                if (dotPosition == static_cast<int>(name.npos))
+                size_t dotPosition = name.find(".");
+                if (dotPosition == std::string::npos)
                 {
                     for (auto it = stack.rbegin(); it != stack.rend(); ++it)
                     {
@@ -191,9 +192,9 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 }
                 else
                 {
-                    std::vector<int> dotPositions;
-                    dotPositions.push_back(-1);
-                    while (dotPosition != static_cast<int>(name.npos))
+                    std::vector<size_t> dotPositions;
+                    dotPositions.push_back(std::string::npos);
+                    while (dotPosition != std::string::npos)
                     {
                         dotPositions.push_back(dotPosition);
                         dotPosition = name.find(".", dotPosition + 1);
@@ -201,7 +202,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     dotPositions.push_back(name.size());
                     std::vector<std::string> names;
                     names.reserve(dotPositions.size() - 1);
-                    for (int i = 1; i < static_cast<int>(dotPositions.size()); i++)
+                    for (size_t i = 1; i < dotPositions.size(); i++)
                         names.emplace_back(name.substr(dotPositions[i - 1] + 1, dotPositions[i] - dotPositions[i - 1] - 1));
 
                     for (auto it = stack.rbegin(); it != stack.rend(); ++it)
@@ -277,6 +278,22 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 return false;
             }
 
+            static bool is_number_zero(const context& ctx)
+            {
+                switch (ctx.nt)
+                {
+                    case json::num_type::Signed_integer:
+                        return ctx.num.si == 0;
+                    case json::num_type::Unsigned_integer:
+                        return ctx.num.ui == 0;
+                    case json::num_type::Floating_point:
+                    case json::num_type::Double_precision_floating_point:
+                        return std::fpclassify(ctx.num.d) == FP_ZERO;
+                    default:
+                        return false;
+                }
+            }
+
             void render_internal(int actionBegin, int actionEnd, std::vector<const context*>& stack, std::string& out, int indent) const
             {
                 int current = actionBegin;
@@ -328,7 +345,9 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 case json::type::Function:
                                 {
                                     std::string execute_result = ctx.execute();
-                                    while (execute_result.find("{{") != std::string::npos)
+                                    // render the lambda's result once; rendering it again would parse
+                                    // the values it interpolated as template tags
+                                    if (execute_result.find("{{") != std::string::npos)
                                     {
                                         template_t result_plug(execute_result);
                                         execute_result = result_plug.render_string(*(stack[0]));
@@ -368,6 +387,12 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 case json::type::Null:
                                     stack.emplace_back(&nullContext);
                                     break;
+                                case json::type::Number:
+                                    if (is_number_zero(ctx))
+                                        stack.emplace_back(&nullContext);
+                                    else
+                                        current = action.pos;
+                                    break;
                                 default:
                                     current = action.pos;
                                     break;
@@ -397,6 +422,11 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                     current = action.pos;
                                     break;
                                 case json::type::Number:
+                                    if (is_number_zero(ctx))
+                                        current = action.pos;
+                                    else
+                                        stack.push_back(&ctx);
+                                    break;
                                 case json::type::String:
                                 case json::type::Object:
                                 case json::type::True:

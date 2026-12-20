@@ -183,6 +183,12 @@ namespace crow
             headers = std::move(r.headers);
             completed_ = r.completed_;
             file_info = std::move(r.file_info);
+#ifdef CROW_ENABLE_COMPRESSION
+            compressed = r.compressed;
+#endif
+            manual_length_header = r.manual_length_header;
+            // skip_body is not copied: the router sets it on the connection's response
+            // for a HEAD request before the handler's returned response is assigned to it.
             return *this;
         }
 
@@ -254,15 +260,21 @@ namespace crow
                 completed_ = true;
                 if (skip_body)
                 {
-                    set_header("Content-Length", std::to_string(body.size()));
+                    // static responses already carry the file size in Content-Length,
+                    // which is what the equivalent GET response would send (RFC 9110 9.3.2)
+                    if (!is_static_type())
+                        set_header("Content-Length", std::to_string(body.size()));
                     body = "";
                     manual_length_header = true;
                 }
                 if (complete_request_handler_)
                 {
-                    complete_request_handler_();
-                    manual_length_header = false;
-                    skip_body = false;
+                    // The handler may hold the last reference to the connection that owns
+                    // this response, and the connection clears it while it runs. Call it
+                    // from a local copy so it stays alive until it returns.
+                    auto handler = std::move(complete_request_handler_);
+                    complete_request_handler_ = nullptr;
+                    handler();
                 }
             }
         }
@@ -412,7 +424,7 @@ namespace crow
             auto& status = statusCodes.find(code)->second;
             buffers.emplace_back(status.data(), status.size());
 
-            if (code >= 400 && body.empty())
+            if (code >= 400 && body.empty() && !skip_body)
                 body = statusCodes[code].substr(9);
 
             for (auto& kv : headers)

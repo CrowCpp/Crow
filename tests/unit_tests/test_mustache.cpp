@@ -2,6 +2,8 @@
 
 #include "crow.h"
 
+#include <type_traits>
+
 using namespace std;
 using namespace crow;
 
@@ -51,6 +53,47 @@ TEST_CASE("template_double", "[mustache]")
     CHECK(Catch::Approx(std::stod(numeric_part)) == 3.14159);
 } // template_double
 
+TEMPLATE_TEST_CASE("template_numeric_sections", "[mustache]", int, unsigned int, float, double)
+{
+    auto t = mustache::compile("{{#value}}nonzero{{/value}}{{^value}}zero{{/value}}|{{name}}");
+    mustache::context ctx;
+    ctx["name"] = "after";
+
+    ctx["value"] = TestType(0);
+    CHECK(t.render_string(ctx) == "zero|after");
+
+    ctx["value"] = TestType(1);
+    CHECK(t.render_string(ctx) == "nonzero|after");
+
+    if constexpr (std::is_signed<TestType>::value)
+    {
+        ctx["value"] = TestType(-1);
+        CHECK(t.render_string(ctx) == "nonzero|after");
+    }
+
+    if constexpr (std::is_floating_point<TestType>::value)
+    {
+        ctx["value"] = TestType(-0.0);
+        CHECK(t.render_string(ctx) == "zero|after");
+
+        ctx["value"] = TestType(0.5);
+        CHECK(t.render_string(ctx) == "nonzero|after");
+    }
+}
+
+TEST_CASE("template_numeric_sections_nested_context", "[mustache]")
+{
+    auto t = mustache::compile("{{#outer}}{{#value}}nonzero{{/value}}"
+                              "{{^value}}{{name}}{{/value}}|{{name}}{{/outer}}");
+    mustache::context ctx;
+    ctx["outer"]["name"] = "outer";
+    ctx["outer"]["value"] = 0;
+    CHECK(t.render_string(ctx) == "outer|outer");
+
+    ctx["outer"]["value"] = "0";
+    CHECK(t.render_string(ctx) == "nonzero|outer");
+}
+
 TEST_CASE("template_nested_keys")
 {
     auto t = crow::mustache::compile(R"---(Name: {{user.name}}, City: {{user.address.city}})---");
@@ -72,6 +115,23 @@ TEST_CASE("template_function", "[mustache]")
     auto result = t.render_string(ctx);
     CHECK("attack of killer tomatoes, IN SPACE!" == result);
 } // template_function
+
+TEST_CASE("template_function_renders_result_once", "[mustache]")
+{
+    auto t = crow::mustache::compile("Hello {{greeting}}");
+    crow::mustache::context ctx;
+    ctx["secret"] = "s3cr3t";
+    ctx["greeting"] = std::function<std::string(std::string)>([](std::string) {
+        return std::string("dear {{name}}");
+    });
+
+    ctx["name"] = "{{secret}}";
+    CHECK(t.render_string(ctx) == "Hello dear {{secret}}");
+
+    // used to re-render forever
+    ctx["name"] = "{{name}}";
+    CHECK(t.render_string(ctx) == "Hello dear {{name}}");
+} // template_function_renders_result_once
 
 TEST_CASE("template_function_empty", "[mustache]")
 {
@@ -149,7 +209,7 @@ TEST_CASE("template_load", "[mustache]")
     ctx["name"] = "killer tomatoes";
     auto result = t.render_string(ctx);
     CHECK("attack of killer tomatoes" == result);
-    unlink("test.mustache");
+    std::remove("test.mustache");
 } // template_load
 
 TEST_CASE("template_custom_loader", "[mustache]")
