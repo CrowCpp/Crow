@@ -192,3 +192,28 @@ TEST_CASE("ordered_object supports container operations", "[ordered_object]")
     CHECK(value.size() == 0);
     CHECK(value.begin() == value.end());
 }
+
+TEST_CASE("parameter tag compatibility")
+{
+    auto compatible = [](const char* route, uint64_t handler_tag) {
+        return black_magic::is_parameter_tag_compatible(
+          black_magic::get_parameter_tag_runtime(route), handler_tag);
+    };
+
+    // Same parameter count, but different types or order.
+    CHECK_FALSE(compatible("/x/<int>", black_magic::compute_parameter_tag_from_args_list<std::string>::value));
+    CHECK_FALSE(compatible("/x/<string>", black_magic::compute_parameter_tag_from_args_list<int>::value));
+    CHECK_FALSE(compatible("/x/<int>/<string>", black_magic::compute_parameter_tag_from_args_list<std::string, int>::value));
+    CHECK_FALSE(compatible("/x/<uint>", black_magic::compute_parameter_tag_from_args_list<int>::value));
+    CHECK_FALSE(compatible("/x/<double>", black_magic::compute_parameter_tag_from_args_list<std::string>::value));
+
+    CHECK(compatible("/x/<int>", black_magic::compute_parameter_tag_from_args_list<int>::value));
+    CHECK(compatible("/x/<uint>", black_magic::compute_parameter_tag_from_args_list<unsigned>::value));
+    CHECK(compatible("/x/<double>", black_magic::compute_parameter_tag_from_args_list<double>::value));
+    CHECK(compatible("/x/<string>", black_magic::compute_parameter_tag_from_args_list<std::string>::value));
+    CHECK(compatible("/x/<path>", black_magic::compute_parameter_tag_from_args_list<std::string>::value));
+    CHECK(compatible("/x/<int>/<string>", black_magic::compute_parameter_tag_from_args_list<int, std::string>::value));
+    CHECK_FALSE(compatible("/x/<int>/<string>", black_magic::compute_parameter_tag_from_args_list<int>::value));
+    CHECK_FALSE(compatible("/x/<int>", black_magic::compute_parameter_tag_from_args_list<int, std::string>::value));
+    CHECK(compatible("/x", black_magic::compute_parameter_tag_from_args_list<>::value));
+}
