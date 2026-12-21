@@ -1,6 +1,6 @@
 {
     "name": "crow",
-    "version-string": "1.3.5",
+    "version-string": "1.3.6",
     "dependencies": [
         "asio",
         "openssl",
