@@ -114,12 +114,14 @@ namespace crow
             // A new request begins here (on_url may fire more than once for a URL split across reads).
             // Reset what the previous request on this keep-alive connection left behind before anything
             // can complete this one: a request completed early here or in handle_header() runs the after
-            // handlers on ctx_. The response flags are reset here rather than in response::clear(), which
-            // the 100-continue write in handle_header() calls in the middle of a request.
+            // handlers on ctx_. The response flags (including completed_) are reset here rather than in
+            // response::clear(), which the 100-continue write in handle_header() calls mid-request and
+            // which the synchronous writes call before response::end() returns (#1059).
             ctx_ = detail::context<Middlewares...>();
             req_.middleware_context = static_cast<void*>(&ctx_);
             req_.middleware_container = static_cast<void*>(middlewares_);
             add_keep_alive_ = false;
+            res.completed_ = false;
             res.skip_body = false;
             res.manual_length_header = false;
 #ifdef CROW_ENABLE_COMPRESSION
@@ -367,7 +369,7 @@ namespace crow
             }
 
             res.end();
-            res.clear();
+            clear_response_after_write();
             buffers_.clear();
             parser_.clear();
         }
@@ -423,7 +425,7 @@ namespace crow
                 }
 
                 res.end();
-                res.clear();
+                clear_response_after_write();
                 buffers_.clear();
                 parser_.clear();
             }
@@ -478,7 +480,7 @@ namespace crow
             asio::async_write(
               adaptor_.socket(), buffers_,
               [self](const error_code& ec, std::size_t /*bytes_transferred*/) {
-                  self->res.clear();
+                  self->clear_response_after_write();
                   self->res_body_copy_.clear();
                   if (!self->continue_requested)
                   {
@@ -515,7 +517,7 @@ namespace crow
                 CROW_LOG_DEBUG << this << " from write (sync)(2)";
             }
 
-            this->res.clear();
+            this->clear_response_after_write();
             this->res_body_copy_.clear();
             if (this->continue_requested)
             {
@@ -527,6 +529,16 @@ namespace crow
             }
 
             return ec;
+        }
+
+        /// Clear response payload after writing without resetting completed_, so
+        /// res.is_completed() stays true immediately after res.end() returns (#1059).
+        /// completed_ is reset at the start of the next request in handle_url().
+        void clear_response_after_write()
+        {
+            const bool completed = res.completed_;
+            res.clear();
+            res.completed_ = completed;
         }
 
         void cancel_deadline_timer()

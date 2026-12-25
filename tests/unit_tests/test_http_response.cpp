@@ -72,3 +72,13 @@ TEST_CASE("response_move_keeps_flags")
     // skip_body marks a HEAD request and stays with the response it was set on.
     CHECK(assigned.skip_body);
 } // response_move_keeps_flags
+
+TEST_CASE("response_clear_resets_completed")
+{
+    response res("text");
+    CHECK_FALSE(res.is_completed());
+    res.end();
+    CHECK(res.is_completed());
+    res.clear();
+    CHECK_FALSE(res.is_completed());
+} // response_clear_resets_completed
