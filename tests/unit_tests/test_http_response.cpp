@@ -1,5 +1,9 @@
 #include "catch2/catch_all.hpp"
 
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+
 #include "crow.h"
 
 using namespace crow;
@@ -30,7 +34,39 @@ TEST_CASE("custom_content_types")
     CHECK("text/plain" == response("image/", "").get_header_value("Content-Type"));
     CHECK("text/plain" == response("/json", "").get_header_value("Content-Type"));
 
+    // extensions and mime types are case-insensitive
+    CHECK("image/png" == response("PNG", "").get_header_value("Content-Type"));
+    CHECK("image/jpeg" == response("Jpg", "").get_header_value("Content-Type"));
+    CHECK("Image/PNG" == response("Image/PNG", "").get_header_value("Content-Type"));
+    CHECK("TEXT/CSV" == response("TEXT/CSV", "").get_header_value("Content-Type"));
+
 } // custom_content_types
+
+TEST_CASE("static_file_content_type")
+{
+    // an upper-case extension still maps to its mime type
+    {
+        std::ofstream file("crow_test_photo.PNG");
+        file << "fake";
+    }
+    response res;
+    res.set_static_file_info_unsafe("crow_test_photo.PNG");
+    CHECK(200 == res.code);
+    CHECK("image/png" == res.get_header_value("Content-Type"));
+    std::remove("crow_test_photo.PNG");
+
+    // a dot in a directory name is not a file extension
+    std::filesystem::create_directories("crow_test_dir.png");
+    {
+        std::ofstream file("crow_test_dir.png/LICENSE");
+        file << "text";
+    }
+    response res2;
+    res2.set_static_file_info_unsafe("crow_test_dir.png/LICENSE");
+    CHECK(200 == res2.code);
+    CHECK("text/plain" == res2.get_header_value("Content-Type"));
+    std::filesystem::remove_all("crow_test_dir.png");
+} // static_file_content_type
 
 TEST_CASE("simple_response")
 {

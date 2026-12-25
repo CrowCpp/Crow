@@ -1,4 +1,5 @@
 #pragma once
+#include <cctype>
 #include <string>
 #include <unordered_map>
 #include <ios>
@@ -96,10 +97,18 @@ namespace crow
                 {
                     continue;
                 }
-                // strncmp is used rather than substr to avoid allocation,
-                // but a string_view approach would be better if Crow
-                // migrates to C++17.
-                if (strncmp(parent.c_str(), candidate.c_str(), parent.size()) == 0)
+                // Mime types are case-insensitive, so compare the parent
+                // type without regard to case (e.g. "Image/PNG" is valid).
+                bool matches = true;
+                for (std::size_t i = 0; i < parent.size(); i++)
+                {
+                    if (std::tolower(static_cast<unsigned char>(candidate[i])) != parent[i])
+                    {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches)
                 {
                     return true;
                 }
@@ -112,7 +121,14 @@ namespace crow
         // Defaults to text/plain.
         static std::string get_mime_type(const std::string& contentType)
         {
-            const auto mimeTypeIterator = mime_types.find(contentType);
+            // File extensions are case-insensitive (e.g. "photo.PNG"),
+            // and the mime_types table only holds lower-case keys.
+            std::string lowerContentType = contentType;
+            for (char& c : lowerContentType)
+            {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            const auto mimeTypeIterator = mime_types.find(lowerContentType);
             if (mimeTypeIterator != mime_types.end())
             {
                 return mimeTypeIterator->second;
@@ -332,12 +348,24 @@ namespace crow
 
                 if (content_type.empty())
                 {
+                    // Only a dot in the file name itself starts an extension;
+                    // a dot in a directory name (e.g. "dir.png/LICENSE") does not.
+                    std::size_t last_slash = path.find_last_of("/\\");
                     std::size_t last_dot = path.find_last_of('.');
-                    std::string extension = path.substr(last_dot + 1);
+                    std::string extension;
+                    if (last_dot != std::string::npos &&
+                        (last_slash == std::string::npos || last_dot > last_slash + 1))
+                    {
+                        extension = path.substr(last_dot + 1);
+                    }
 
                     if (!extension.empty())
                     {
                         this->add_header("Content-Type", get_mime_type(extension));
+                    }
+                    else
+                    {
+                        this->add_header("Content-Type", "text/plain");
                     }
                 }
                 else
