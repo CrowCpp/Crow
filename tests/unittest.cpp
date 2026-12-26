@@ -187,6 +187,70 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
     }
 } // QueryStringKeptOutOfUrlAcrossReads
 
+TEST_CASE("EmptyRequestHeaderValueIsKept")
+{
+    // Minimal handler satisfying the HTTPParser Handler interface.
+    struct Handler
+    {
+        void handle_url() {}
+        void handle_header() {}
+        void handle() {}
+    };
+
+    // An empty field value is legal, so the header has to reach req.headers like
+    // any other. Before the fix it was dropped unless it happened to be the last
+    // header of the block.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nX-Empty:\r\nX-Next: 1\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("X-Empty") == 1u);
+        CHECK(parser.req.get_header_value("X-Empty") == "");
+        CHECK(parser.req.get_header_value("X-Next") == "1");
+        CHECK(parser.req.get_header_value("Host") == "x");
+    }
+
+    // A value made only of optional whitespace is the same case.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nX-Blank: \t \r\nX-Next: 1\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("X-Blank") == 1u);
+        CHECK(parser.req.get_header_value("X-Blank") == "");
+        CHECK(parser.req.get_header_value("X-Next") == "1");
+    }
+
+    // Consecutive empty values, with the headers around them keeping their own.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nX-E1:\r\nX-E2:\r\nAuthorization: tok\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("X-E1") == 1u);
+        CHECK(parser.req.headers.count("X-E2") == 1u);
+        CHECK(parser.req.get_header_value("Authorization") == "tok");
+    }
+
+    // The count a duplicate-header check sees must not depend on which of the two
+    // lines carries the empty value.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nCookie:\r\nCookie: a=1\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("Cookie") == 2u);
+    }
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1\r\nCookie:\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("Cookie") == 2u);
+    }
+} // EmptyRequestHeaderValueIsKept
+
 TEST_CASE("ParameterTagging")
 {
     static_assert(black_magic::is_valid("<int><int><int>"), "valid url");
