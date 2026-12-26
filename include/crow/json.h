@@ -13,12 +13,24 @@
 #include <vector>
 #include <cmath>
 #include <cfloat>
+#include <charconv>
+#include <clocale>
+#include <cstring>
 #include <utility>
 
 #include "crow/utility.h"
 #include "crow/settings.h"
 #include "crow/returnable.h"
 #include "crow/logging.h"
+
+// std::to_chars for floating-point types is part of C++17, but several standard
+// libraries shipped it well after the integer overloads. libc++ has had it since
+// LLVM 14 and only defines __cpp_lib_to_chars once from_chars is done too.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define CROW_JSON_HAS_FP_TO_CHARS
+#elif defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 14000
+#define CROW_JSON_HAS_FP_TO_CHARS
+#endif
 
 using std::isinf;
 using std::isnan;
@@ -1976,21 +1988,53 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 exp // in the exponent
                             } f_state;
                             char outbuf[128];
-                            if (v.nt == num_type::Double_precision_floating_point)
+                            const bool is_double = (v.nt == num_type::Double_precision_floating_point);
+                            bool formatted = false;
+#ifdef CROW_JSON_HAS_FP_TO_CHARS
                             {
-#ifdef _MSC_VER
-                                sprintf_s(outbuf, sizeof(outbuf), "%.*g", std::numeric_limits<double>::max_digits10, v.num.d);
-#else
-                                snprintf(outbuf, sizeof(outbuf), "%.*g", std::numeric_limits<double>::max_digits10, v.num.d);
-#endif
+                                // std::to_chars is locale independent, and these arguments produce
+                                // the exact same output as the "%.*g" / "%f" calls below
+                                const std::to_chars_result res = is_double ?
+                                                                   std::to_chars(outbuf, outbuf + sizeof(outbuf) - 1, v.num.d, std::chars_format::general, std::numeric_limits<double>::max_digits10) :
+                                                                   std::to_chars(outbuf, outbuf + sizeof(outbuf) - 1, v.num.d, std::chars_format::fixed, 6);
+                                if (res.ec == std::errc())
+                                {
+                                    *res.ptr = '\0';
+                                    formatted = true;
+                                }
                             }
-                            else
-                            {
-#ifdef _MSC_VER
-                                sprintf_s(outbuf, sizeof(outbuf), "%f", v.num.d);
-#else
-                                snprintf(outbuf, sizeof(outbuf), "%f", v.num.d);
 #endif
+                            if (!formatted)
+                            {
+                                if (is_double)
+                                {
+#ifdef _MSC_VER
+                                    sprintf_s(outbuf, sizeof(outbuf), "%.*g", std::numeric_limits<double>::max_digits10, v.num.d);
+#else
+                                    snprintf(outbuf, sizeof(outbuf), "%.*g", std::numeric_limits<double>::max_digits10, v.num.d);
+#endif
+                                }
+                                else
+                                {
+#ifdef _MSC_VER
+                                    sprintf_s(outbuf, sizeof(outbuf), "%f", v.num.d);
+#else
+                                    snprintf(outbuf, sizeof(outbuf), "%f", v.num.d);
+#endif
+                                }
+                                // printf formats with the decimal point of the C locale (e.g. ',' after
+                                // setlocale(LC_ALL, "de_DE.UTF-8")), but JSON numbers always use '.'
+                                const char* locale_dp = std::localeconv()->decimal_point;
+                                if (locale_dp != nullptr && locale_dp[0] != '\0' && std::strcmp(locale_dp, ".") != 0)
+                                {
+                                    char* pos_dp = std::strstr(outbuf, locale_dp);
+                                    if (pos_dp != nullptr)
+                                    {
+                                        const size_t dp_len = std::strlen(locale_dp);
+                                        *pos_dp = '.';
+                                        std::memmove(pos_dp + 1, pos_dp + dp_len, std::strlen(pos_dp + dp_len) + 1);
+                                    }
+                                }
                             }
                             char* p = &outbuf[0];
                             char* pos_first_trailing_0 = nullptr;
