@@ -1288,6 +1288,34 @@ TEST_CASE("middleware_cookieparser_parse")
     app.stop();
 } // middleware_cookieparser_parse
 
+TEST_CASE("middleware_cookieparser_parse_nameless")
+{
+    App<CookieParser> app;
+
+    std::string session;
+    std::string csrf;
+
+    CROW_ROUTE(app, "/")
+    ([&](const request& req) {
+        {
+            auto& ctx = app.get_context<CookieParser>(req);
+            session = ctx.get_cookie("session");
+            csrf = ctx.get_cookie("csrf");
+        }
+
+        return "";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+    // a cookie with an empty name reaches the server as a pair without '='
+    auto resp = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                                    "GET /\r\nCookie: nameless; session=abc123; empty; csrf=tok\r\n\r\n");
+    CHECK("abc123" == session);
+    CHECK("tok" == csrf);
+    app.stop();
+} // middleware_cookieparser_parse_nameless
+
 
 TEST_CASE("middleware_cookieparser_format")
 {
