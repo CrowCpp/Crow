@@ -4486,3 +4486,87 @@ TEST_CASE("Trailing-slash redirects")
     REQUIRE(trigger.find("Location: /attacker.example/")!=std::string::npos);
 } // local_middleware
 
+// Regression test for #1059: synchronous writes called res.clear() before res.end() returned,
+// resetting completed_ to false so res.is_completed() immediately after res.end() returned false.
+TEST_CASE("is_completed_remains_true_after_end")
+{
+    SimpleApp app;
+    app.stream_threshold(16);
+
+    std::atomic<bool> completed_before_end{true};
+    std::atomic<bool> completed_after_end{false};
+    std::atomic<bool> completed_after_second_end{false};
+    std::atomic<int> request_count{0};
+    std::promise<void> done_p[3];
+
+    CROW_ROUTE(app, "/auth")
+    ([&](const request&, response& res) {
+        int n = ++request_count;
+        completed_before_end = res.is_completed();
+        res = response(crow::status::OK, "okay");
+        res.end();
+        completed_after_end = res.is_completed();
+        if (n == 1)
+        {
+            // Calling end() a second time must be a no-op and must not break keep-alive.
+            res.end();
+            completed_after_second_end = res.is_completed();
+        }
+        if (n >= 1 && n <= 3)
+            done_p[n - 1].set_value();
+    });
+
+    std::atomic<bool> stream_completed_before_end{true};
+    std::atomic<bool> stream_completed_after_end{false};
+    std::promise<void> stream_done_p;
+    CROW_ROUTE(app, "/stream")
+    ([&](const request&, response& res) {
+        stream_completed_before_end = res.is_completed();
+        res = response(crow::status::OK, std::string(64, 'x'));
+        res.end();
+        stream_completed_after_end = res.is_completed();
+        stream_done_p.set_value();
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+
+    HttpClient c(LOCALHOST_ADDRESS, 45451);
+
+    c.send("GET /auth HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    auto resp1 = c.receive();
+    done_p[0].get_future().wait();
+    CHECK(resp1.find("200 OK") != std::string::npos);
+    CHECK_FALSE(completed_before_end);
+    CHECK(completed_after_end);
+    CHECK(completed_after_second_end);
+
+    // Second request on the same keep-alive socket must see completed_ reset to false.
+    c.send("GET /auth HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    auto resp2 = c.receive();
+    done_p[1].get_future().wait();
+    CHECK(resp2.find("200 OK") != std::string::npos);
+    CHECK_FALSE(completed_before_end);
+    CHECK(completed_after_end);
+
+    // Streamed response (body >= stream_threshold) must also keep completed_ == true after end().
+    // Use a separate client so draining the multi-write streamed body cannot overlap the next read.
+    HttpClient stream_client(LOCALHOST_ADDRESS, 45451);
+    stream_client.send("GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    auto stream_resp = stream_client.receive();
+    stream_done_p.get_future().wait();
+    CHECK(stream_resp.find("200 OK") != std::string::npos);
+    CHECK_FALSE(stream_completed_before_end);
+    CHECK(stream_completed_after_end);
+
+    // Subsequent keep-alive request on the original socket must still succeed cleanly.
+    c.send("GET /auth HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    auto resp3 = c.receive();
+    done_p[2].get_future().wait();
+    CHECK(resp3.find("200 OK") != std::string::npos);
+    CHECK_FALSE(completed_before_end);
+    CHECK(completed_after_end);
+
+    app.stop();
+} // is_completed_remains_true_after_end
+
