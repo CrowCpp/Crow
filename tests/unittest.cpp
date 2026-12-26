@@ -2214,6 +2214,67 @@ TEST_CASE("multipart_view_empty_boundary")
     }
 } // multipart_view_empty_boundary
 
+TEST_CASE("multipart_boundary_content_type_parameters")
+{
+    // The boundary used to be everything that followed the first `boundary=` substring of
+    // Content-Type, so a parameter coming after it ended up in the delimiter and a `boundary=`
+    // inside another parameter's quoted value was read instead of the real one. Both parsers now
+    // walk the parameter list (RFC 2045 section 5.1).
+    const auto make_body = [](const std::string& boundary) {
+        return "--" + boundary + "\r\nContent-Disposition: form-data; name=\"hello\"\r\n\r\nworld\r\n--" + boundary + "--\r\n";
+    };
+    const std::string body = make_body("CROW-BOUNDARY");
+
+    SimpleApp app;
+
+    CROW_ROUTE(app, "/multipart")
+    ([](const crow::request& req, crow::response& res) {
+        multipart::message msg(req);
+        res.body = msg.dump();
+        res.end();
+    });
+
+    CROW_ROUTE(app, "/multipart_view")
+    ([](const crow::request& req, crow::response& res) {
+        multipart::message_view msg(req);
+        res.body = msg.dump();
+        res.end();
+    });
+
+    app.validate();
+
+    const auto run = [&app](const char* url, const std::string& content_type, const std::string& request_body) {
+        request req;
+        response res;
+        req.url = url;
+        req.add_header("Content-Type", content_type);
+        req.body = request_body;
+        app.handle_full(req, res);
+        return res;
+    };
+
+    const char* urls[] = {"/multipart", "/multipart_view"};
+    for (const char* url : urls)
+    {
+        // a parameter after the boundary is not part of the boundary
+        CHECK(run(url, "multipart/form-data; boundary=CROW-BOUNDARY; charset=utf-8", body).body == body);
+        CHECK(run(url, "multipart/form-data; boundary=\"CROW-BOUNDARY\"; charset=utf-8", body).body == body);
+        CHECK(run(url, "multipart/form-data; boundary=CROW-BOUNDARY ; charset=utf-8", body).body == body);
+
+        // parameter names are case insensitive
+        CHECK(run(url, "multipart/form-data; BOUNDARY=CROW-BOUNDARY", body).body == body);
+
+        // `boundary=` inside another parameter's value is not the boundary parameter
+        const std::string decoy = "multipart/form-data; name=\"boundary=DECOY\"; boundary=CROW-BOUNDARY";
+        CHECK(run(url, decoy, body).body == body);
+        CHECK(run(url, decoy, make_body("DECOY\"; boundary=CROW-BOUNDARY")).code == 400);
+
+        // a ';' terminates the boundary, so it cannot be smuggled into the delimiter
+        CHECK(run(url, "multipart/form-data; boundary=CROW;BOUNDARY", make_body("CROW")).body == make_body("CROW"));
+        CHECK(run(url, "multipart/form-data; boundary=CROW;BOUNDARY", make_body("CROW;BOUNDARY")).code == 400);
+    }
+} // multipart_boundary_content_type_parameters
+
 TEST_CASE("send_file")
 {
 

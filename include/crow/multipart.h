@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sstream>
 
@@ -48,6 +49,55 @@ namespace crow
         inline const header& get_header_object(const T& headers, const std::string& key)
         {
             return get_header_value_object<header>(headers, key);
+        }
+
+        /// Return the value of the `boundary` parameter of a `multipart/*` Content-Type header.
+
+        ///
+        /// Parameter names are case insensitive and a value can be a quoted string, so the parameter
+        /// list is walked instead of searching the whole header for `boundary=` (RFC 2045 section 5.1).
+        /// Returns an empty view when the parameter is absent or has no value.
+        inline std::string_view get_boundary(const std::string_view content_type)
+        {
+            size_t pos = content_type.find(';');
+            while (pos != std::string_view::npos)
+            {
+                pos = content_type.find_first_not_of(" \t", pos + 1);
+                if (pos == std::string_view::npos)
+                    break;
+
+                const size_t equals = content_type.find('=', pos);
+                if (equals == std::string_view::npos)
+                    break;
+
+                size_t name_end = equals;
+                while (name_end > pos && (content_type[name_end - 1] == ' ' || content_type[name_end - 1] == '\t'))
+                    name_end--;
+                const bool is_boundary = utility::string_equals(content_type.substr(pos, name_end - pos), "boundary");
+
+                pos = equals + 1;
+                std::string_view value;
+                if (pos < content_type.size() && content_type[pos] == '\"')
+                {
+                    const size_t closing = content_type.find('\"', pos + 1);
+                    if (closing == std::string_view::npos)
+                        break; // unterminated quoted string
+                    value = content_type.substr(pos + 1, closing - pos - 1);
+                    pos = content_type.find(';', closing + 1);
+                }
+                else
+                {
+                    const size_t end = content_type.find(';', pos);
+                    value = content_type.substr(pos, end == std::string_view::npos ? end : end - pos);
+                    const size_t value_end = value.find_last_not_of(" \t");
+                    value = value.substr(0, value_end == std::string_view::npos ? 0 : value_end + 1);
+                    pos = end;
+                }
+
+                if (is_boundary)
+                    return value;
+            }
+            return {};
         }
 
         ///One part of the multipart message
@@ -159,22 +209,6 @@ namespace crow
             }
 
         private:
-            std::string get_boundary(const std::string& header) const
-            {
-                constexpr char boundary_text[] = "boundary=";
-                size_t found = header.find(boundary_text);
-                if (found != std::string::npos)
-                {
-                    std::string to_return(header.substr(found + strlen(boundary_text)));
-                    if (to_return[0] == '\"')
-                    {
-                        to_return = to_return.substr(1, to_return.length() - 2);
-                    }
-                    return to_return;
-                }
-                return std::string();
-            }
-
             void parse_body(std::string body)
             {
                 std::string delimiter = dd + boundary;

@@ -180,23 +180,6 @@ namespace crow
             }
 
         private:
-            static std::string_view get_boundary(const std::string_view header)
-            {
-                constexpr std::string_view boundary_text = "boundary=";
-                const size_t found = header.find(boundary_text);
-                if (found == std::string_view::npos)
-                {
-                    return {};
-                }
-
-                const std::string_view to_return = header.substr(found + boundary_text.size());
-                if (!to_return.empty() && to_return[0] == '\"')
-                {
-                    return to_return.substr(1, to_return.length() - 2);
-                }
-                return to_return;
-            }
-
             void parse_body(std::string_view body)
             {
                 const std::string delimiter = dd + boundary;
