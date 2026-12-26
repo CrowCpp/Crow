@@ -3565,6 +3565,50 @@ TEST_CASE("task_timer")
     io_thread.join();
 } // task_timer
 
+TEST_CASE("task_timer_identifiers_are_not_reused")
+{
+    using work_guard_type = asio::executor_work_guard<asio::io_context::executor_type>;
+
+    asio::io_context io_context;
+    work_guard_type work_guard(io_context.get_executor());
+    thread io_thread([&io_context]() {
+        io_context.run();
+    });
+
+    crow::detail::task_timer timer(io_context, std::chrono::milliseconds(100));
+
+    // a connection arms its deadline and cancels it again while it handles a request
+    const auto first_id = timer.schedule([]() {}, 20);
+    timer.cancel(first_id);
+
+    asio::steady_timer t(io_context);
+    asio_error_code ec;
+
+    // ticks keep running while nothing is scheduled
+    t.expires_after(3 * timer.get_tick_length());
+    t.wait(ec);
+    CHECK(!ec);
+
+    // another connection arms its own deadline in that window
+    bool second_fired = false;
+    const auto second_id = timer.schedule([&second_fired]() {
+        second_fired = true;
+    },
+                                          3);
+    CHECK(second_id != first_id);
+
+    // the first connection re-arms, cancelling the identifier it still holds
+    timer.cancel(first_id);
+
+    t.expires_after(6 * timer.get_tick_length());
+    t.wait(ec);
+    CHECK(!ec);
+    CHECK(second_fired == true);
+
+    io_context.stop();
+    io_thread.join();
+} // task_timer_identifiers_are_not_reused
+
 TEST_CASE("http2_upgrade_is_ignored")
 {
     // Crow does not support HTTP/2 so upgrade headers must be ignored
