@@ -920,7 +920,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             //if the function was called on a node at the end of the string (the last recursion), return the nodes rule index, and whatever params were passed to the function
             if (pos == req_url.size())
             {
-                found_BP = std::move(*blueprints);
                 return routing_handle_result{node.rule_index, *blueprints, *params};
             }
 
@@ -946,7 +945,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 auto ret = find(req_url, child, eptr - req_url.data(), params, blueprints);
                                 update_found(ret);
                                 params->int_params.pop_back();
-                                if (!blueprints->empty()) blueprints->pop_back();
+                                if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                             }
                         }
                     }
@@ -967,7 +966,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 auto ret = find(req_url, child, eptr - req_url.data(), params, blueprints);
                                 update_found(ret);
                                 params->uint_params.pop_back();
-                                if (!blueprints->empty()) blueprints->pop_back();
+                                if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                             }
                         }
                     }
@@ -988,7 +987,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 auto ret = find(req_url, child, eptr - req_url.data(), params, blueprints);
                                 update_found(ret);
                                 params->double_params.pop_back();
-                                if (!blueprints->empty()) blueprints->pop_back();
+                                if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                             }
                         }
                     }
@@ -1010,7 +1009,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                             auto ret = find(req_url, child, epos, params, blueprints);
                             update_found(ret);
                             params->string_params.pop_back();
-                            if (!blueprints->empty()) blueprints->pop_back();
+                            if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                         }
                     }
 
@@ -1026,7 +1025,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                             auto ret = find(req_url, child, epos, params, blueprints);
                             update_found(ret);
                             params->string_params.pop_back();
-                            if (!blueprints->empty()) blueprints->pop_back();
+                            if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                         }
                     }
                 }
@@ -1040,13 +1039,13 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                         if (child.blueprint_index != INVALID_BP_ID) blueprints->push_back(child.blueprint_index);
                         auto ret = find(req_url, child, pos + fragment.size(), params, blueprints);
                         update_found(ret);
-                        if (!blueprints->empty()) blueprints->pop_back();
+                        if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                     }
                 }
             }
 
             if (!found_fragment)
-                found_BP = std::move(*blueprints);
+                found_BP = *blueprints;
 
             return routing_handle_result{found, found_BP, match_params}; //Called after all the recursions have been done
         }
