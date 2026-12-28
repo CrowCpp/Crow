@@ -712,6 +712,67 @@ TEST_CASE("json r_string move ownership transfer #1199", "[json]")
     }
 }
 
+TEST_CASE("json copied rvalue has its own text #374", "[json]")
+{
+    const std::string text = R"([{"na\\me":"a\\tb \u0041\"","n":-12,"list":["x\\\\y",[]]},null])";
+    const auto check_first = [](const json::rvalue& first) {
+        CHECK(first["na\\me"].s() == "a\\tb A\"");
+        CHECK(first["n"].i() == -12);
+        CHECK(first["list"][0].s() == "x\\\\y");
+        CHECK(first["list"][1].size() == 0);
+    };
+
+    SECTION("original and copies can all be read")
+    {
+        const auto original = json::load(text);
+        const json::rvalue copy(original);
+        check_first(original[0]);
+        check_first(copy[0]);
+
+        const json::rvalue copy_of_read_value(original);
+        check_first(copy_of_read_value[0]);
+    }
+
+    SECTION("copies outlive the original")
+    {
+        const auto elements = json::load(text).lo();
+        check_first(elements.at(0));
+        CHECK(elements.at(1).t() == json::type::Null);
+
+        json::rvalue assigned = json::load("[\"old\"]");
+        {
+            const auto original = json::load(text);
+            assigned = original;
+        }
+        check_first(assigned[0]);
+    }
+
+    SECTION("a value can be replaced by itself or by one of its elements")
+    {
+        auto x = json::load(text);
+        const auto& self = x;
+        x = self;
+        check_first(x[0]);
+        x = self[0];
+        x = self["list"];
+        CHECK(std::string(x.key()) == "list");
+        CHECK(x[0].s() == "x\\\\y");
+    }
+
+    SECTION("numbers and values without text can be copied")
+    {
+        const auto number = json::load("1");
+        CHECK(json::rvalue(number).nt() == json::num_type::Unsigned_integer);
+        const json::rvalue no_text(json::type::Number);
+        CHECK(json::rvalue(no_text).t() == json::type::Number);
+
+        auto x = json::load(text);
+        const auto moved = std::move(x);
+        CHECK(json::rvalue(x).t() == json::type::Null);
+        check_first(moved[0]);
+    }
+}
+
 TEST_CASE("json_unescape_surrogate_pairs", "[json]")
 {
     // A surrogate pair decodes to a single code point (RFC 8259 section 7).
