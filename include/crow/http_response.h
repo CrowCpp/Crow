@@ -1,4 +1,6 @@
 #pragma once
+#include <cctype>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <ios>
@@ -83,7 +85,7 @@ namespace crow
         {
             // Here we simply check that the candidate type starts with
             // a valid parent type, and has at least one character afterwards.
-            std::array<std::string, 10> valid_parent_types = {
+            static const std::array<std::string, 10> valid_parent_types = {
               "application/", "audio/", "font/", "example/",
               "image/", "message/", "model/", "multipart/",
               "text/", "video/"};
@@ -96,10 +98,18 @@ namespace crow
                 {
                     continue;
                 }
-                // strncmp is used rather than substr to avoid allocation,
-                // but a string_view approach would be better if Crow
-                // migrates to C++17.
-                if (strncmp(parent.c_str(), candidate.c_str(), parent.size()) == 0)
+                // Mime types are case-insensitive, so compare the parent
+                // type without regard to case (e.g. "Image/PNG" is valid).
+                bool matches = true;
+                for (std::size_t i = 0; i < parent.size(); i++)
+                {
+                    if (std::tolower(static_cast<unsigned char>(candidate[i])) != parent[i])
+                    {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches)
                 {
                     return true;
                 }
@@ -112,7 +122,14 @@ namespace crow
         // Defaults to text/plain.
         static std::string get_mime_type(const std::string& contentType)
         {
-            const auto mimeTypeIterator = mime_types.find(contentType);
+            // File extensions are case-insensitive (e.g. "photo.PNG"),
+            // and the mime_types table only holds lower-case keys.
+            std::string lowerContentType = contentType;
+            for (char& c : lowerContentType)
+            {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            const auto mimeTypeIterator = mime_types.find(lowerContentType);
             if (mimeTypeIterator != mime_types.end())
             {
                 return mimeTypeIterator->second;
@@ -332,11 +349,22 @@ namespace crow
 
                 if (content_type.empty())
                 {
-                    std::size_t last_dot = path.find_last_of('.');
-                    std::string extension = path.substr(last_dot + 1);
+                    // std::filesystem::path::extension() only looks at the
+                    // file name, so a dot in a directory name (e.g.
+                    // "dir.png/LICENSE") is not taken as an extension, and
+                    // it handles the platform's path separator.
+                    std::string extension = std::filesystem::path(path).extension().string();
 
-                    if (!extension.empty())
+                    if (extension.empty())
                     {
+                        this->add_header("Content-Type", "text/plain");
+                    }
+                    else
+                    {
+                        if (extension.front() == '.')
+                        {
+                            extension.erase(extension.begin());
+                        }
                         this->add_header("Content-Type", get_mime_type(extension));
                     }
                 }
