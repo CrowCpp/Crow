@@ -266,9 +266,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 }
 
                 accept_timer_.cancel();
-
-                CROW_LOG_INFO << "Closing main IO service (" << &io_context_ << ')';
-                io_context_.stop(); // Close main io_service, after the acceptor is closed
             });
 
             for (auto& io_context : io_context_pool_)
@@ -280,6 +277,8 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 }
             }
 
+            CROW_LOG_INFO << "Closing main IO service (" << &io_context_ << ')';
+            io_context_.stop(); // Close main io_service, after the acceptor is closed
         }
 
         
