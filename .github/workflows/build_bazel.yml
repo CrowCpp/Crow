@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ "master" ]
 
+permissions:
+  contents: read
+
 env:
   BUILD_TYPE: Release
   COVERALLS_PULL_REQUEST: ${{ github.event.number }}
@@ -27,6 +30,8 @@ jobs:
             # windows-2019 not included to spare free minutes
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: Prepare dependencies
       run: |
          if [ "$RUNNER_OS" == "Linux" ]; then
