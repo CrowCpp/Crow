@@ -335,7 +335,7 @@ namespace crow
 
         /// Return a static file as the response body without sanitizing the path (use set_static_file_info instead),
         /// the content_type may be specified explicitly.
-        void set_static_file_info_unsafe(std::string path, std::string content_type = "")
+        void set_static_file_info_unsafe(const std::string& path, std::string content_type = "")
         {
             file_info.path = path;
             file_info.statResult = stat(file_info.path.c_str(), &file_info.statbuf);
