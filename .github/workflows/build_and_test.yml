@@ -35,7 +35,7 @@ jobs:
           - { os: windows-latest, compiler: msvc, cxx_stdlib: msvc }
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - name: Prepare dependencies
@@ -134,7 +134,7 @@ jobs:
       shell: bash
 
     - name: Save report
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'gcc' && matrix.cxx_stdlib == 'libstdc++' && matrix.asio_type == 'boost' && !startsWith(github.ref, 'refs/tags/v')
       with:
         name: coveralls.json
@@ -154,7 +154,7 @@ jobs:
           md5sum "$f"    | awk '{print $1}' > "$f".md5
         done
 
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@v7.0.2
       if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'gcc' && matrix.cxx_stdlib == 'libstdc++' && matrix.asio_type == 'boost' && startsWith(github.ref, 'refs/tags/v')
       with:
         name: packages
@@ -167,7 +167,7 @@ jobs:
     name: Sanitizer Tests (ASan + UBSan)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 

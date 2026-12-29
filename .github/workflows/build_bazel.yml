@@ -29,7 +29,7 @@ jobs:
             # ubuntu-18.04 & mac-os do not work due to compile error on asio
             # windows-2019 not included to spare free minutes
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
     - name: Prepare dependencies
