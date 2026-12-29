@@ -148,21 +148,21 @@ namespace crow
               headers(req.headers),
               boundary(get_boundary(get_header_value("Content-Type")))
             {
-                if (boundary.size() > 70)
+                if (boundary.empty())
+                {
+                    throw bad_request("Empty boundary in multipart message");
+                } 
+                else if (boundary.size() > 70)
                 {
                     // RFC 2046 section 5.1.1 limits the boundary to 70
                     // characters; see message_view for the scanning-cost
                     // rationale.
                     throw bad_request("Multipart boundary exceeds 70 characters");
                 }
-                else if (!boundary.empty())
+                else
                 {
                     content_type = "multipart/form-data; boundary=" + boundary;
                     parse_body(req.body);
-                }
-                else
-                {
-                    throw bad_request("Empty boundary in multipart message");
                 }
             }
 
