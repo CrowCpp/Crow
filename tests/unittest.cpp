@@ -2214,6 +2214,40 @@ TEST_CASE("multipart_view_empty_boundary")
     }
 } // multipart_view_empty_boundary
 
+TEST_CASE("multipart_boundary_length_limit")
+{
+    // RFC 2046 section 5.1.1 limits the boundary to 70 characters.  Longer
+    // attacker-chosen boundaries make the delimiter scan in parse_body()
+    // quadratic in (body size * boundary length) on near-match input, so
+    // both parsers must reject them; a 70-character boundary stays valid.
+    const std::string boundary70(70, 'x');
+    const std::string boundary71(71, 'x');
+    const auto make_body = [](const std::string& boundary) {
+        return "--" + boundary +
+               "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--" +
+               boundary + "--\r\n";
+    };
+
+    {
+        request req;
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary70);
+        req.body = make_body(boundary70);
+        multipart::message msg(req);
+        CHECK(msg.parts.size() == 1);
+        CHECK(msg.parts[0].body == "hello");
+        multipart::message_view msg_view(req);
+        CHECK(msg_view.parts.size() == 1);
+        CHECK(msg_view.parts[0].body == "hello");
+    }
+    {
+        request req;
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary71);
+        req.body = make_body(boundary71);
+        CHECK_THROWS_AS(multipart::message(req), bad_request);
+        CHECK_THROWS_AS(multipart::message_view(req), bad_request);
+    }
+} // multipart_boundary_length_limit
+
 TEST_CASE("send_file")
 {
 
