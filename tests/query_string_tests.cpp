@@ -164,3 +164,24 @@ TEST_CASE( "query string move assignment rebases parameters onto the new buffer"
         REQUIRE( std::string( dst.get( "eps" ) ) == "five" );
     }
 }
+
+TEST_CASE( "get_dict only matches the exact dictionary name" )
+{
+    // a longer name sharing the prefix is a different dictionary
+    crow::query_string qs( "params?pages[size]=3&page[num]=7" );
+    auto dict = qs.get_dict( "page" );
+    REQUIRE( dict.size() == 1 );
+    REQUIRE( dict["num"] == "7" );
+
+    // brackets inside a plain value do not make it a dictionary entry
+    crow::query_string qs2( "params?page=a[b]&page[size]=3" );
+    auto dict2 = qs2.get_dict( "page" );
+    REQUIRE( dict2.size() == 1 );
+    REQUIRE( dict2["size"] == "3" );
+
+    // same for percent-encoded brackets
+    crow::query_string qs3( "params?page%5Bsize%5D=3&pages%5Bnum%5D=7" );
+    auto dict3 = qs3.get_dict( "page" );
+    REQUIRE( dict3.size() == 1 );
+    REQUIRE( dict3["size"] == "3" );
+}

@@ -215,7 +215,7 @@ inline char * qs_k2v(const char * key, char * const * qs_kv, size_t qs_kv_size, 
 inline std::unique_ptr<std::pair<std::string, std::string>> qs_dict_name2kv(const char * dict_name, char * const * qs_kv, size_t qs_kv_size, int nth = 0)
 {
     size_t i;
-    size_t name_len, skip_to_eq, skip_to_brace_open, skip_to_brace_close;
+    size_t name_len;
 
     name_len = strlen(dict_name);
 
@@ -224,55 +224,48 @@ inline std::unique_ptr<std::pair<std::string, std::string>> qs_dict_name2kv(cons
 #else  // _qsSORTING
     for(i=0; i<qs_kv_size; i++)
     {
-        if ( strncmp(dict_name, qs_kv[i], name_len) == 0 )
+        if ( strncmp(dict_name, qs_kv[i], name_len) != 0 )
+            continue;
+
+        // The bracket must follow the name immediately: a prefix match
+        // alone would let get_dict("page") pick up "pages[size]=3", and
+        // brackets inside a value ("page=a[b]") are not a dict entry.
+        // Encoded brackets count too: page%5Bsize%5D=3 matches
+        // page[size]=3 (#1109).
+        const char* rest = qs_kv[i] + name_len;
+        const char* key_begin;
+        const char* key_end;
+        if ( rest[0] == '[' )
         {
-            skip_to_eq = strcspn(qs_kv[i], "=");
-            if ( qs_kv[i][skip_to_eq] == '=' )
-                skip_to_eq++;
-            skip_to_brace_open = strcspn(qs_kv[i], "[");
-            if ( qs_kv[i][skip_to_brace_open] == '[' )
-                skip_to_brace_open++;
-            skip_to_brace_close = strcspn(qs_kv[i], "]");
-
-            // Encoded brackets: page%5Bsize%5D=3 should match page[size]=3 (#1109).
-            if ( skip_to_brace_open == strlen(qs_kv[i]) )
-            {
-                const char* open = strstr(qs_kv[i] + name_len, "%5B");
-                if (!open)
-                    open = strstr(qs_kv[i] + name_len, "%5b");
-                if ( open && open == qs_kv[i] + name_len )
-                {
-                    const char* close = strstr(open + 3, "%5D");
-                    if (!close)
-                        close = strstr(open + 3, "%5d");
-                    if ( close && nth == 0 )
-                    {
-                        auto key = std::string(open + 3, static_cast<size_t>(close - (open + 3)));
-                        auto value = std::string(qs_kv[i] + skip_to_eq);
-                        return std::make_unique<std::pair<std::string, std::string>>(key, value);
-                    }
-                    else if ( close )
-                    {
-                        --nth;
-                        continue;
-                    }
-                }
-            }
-
-            if ( skip_to_brace_open <= skip_to_brace_close &&
-                 skip_to_brace_open > 0 &&
-                 skip_to_brace_close > 0 &&
-                 nth == 0 )
-            {
-                auto key = std::string(qs_kv[i] + skip_to_brace_open, skip_to_brace_close - skip_to_brace_open);
-                auto value = std::string(qs_kv[i] + skip_to_eq);
-                return std::make_unique<std::pair<std::string, std::string>>(key, value);
-            }
-            else
-            {
-                --nth;
-            }
+            key_begin = rest + 1;
+            key_end = strchr(key_begin, ']');
+            if ( !key_end )
+                continue;
         }
+        else if ( strncmp(rest, "%5B", 3) == 0 || strncmp(rest, "%5b", 3) == 0 )
+        {
+            key_begin = rest + 3;
+            key_end = strstr(key_begin, "%5D");
+            if ( !key_end )
+                key_end = strstr(key_begin, "%5d");
+            if ( !key_end )
+                continue;
+        }
+        else
+        {
+            continue;
+        }
+
+        if ( nth > 0 )
+        {
+            --nth;
+            continue;
+        }
+
+        const char* eq = strchr(key_end, '=');
+        auto key = std::string(key_begin, static_cast<size_t>(key_end - key_begin));
+        auto value = std::string(eq ? eq + 1 : "");
+        return std::make_unique<std::pair<std::string, std::string>>(key, value);
     }
 #endif  // _qsSORTING
 
