@@ -14,7 +14,7 @@ var searchData=
   ['set_5fheader_11',['set_header',['../structcrow_1_1response.html#ab2b9a9b9795fa6330bd47b66a716cb0b',1,'crow::response']]],
   ['set_5floader_12',['set_loader',['../namespacecrow_1_1mustache.html#a064911bc597a2a849f008b50cdead53e',1,'crow::mustache']]],
   ['set_5fstatic_5ffile_5finfo_13',['set_static_file_info',['../structcrow_1_1response.html#a53a9d396455de4120d9d7a1b9e414c98',1,'crow::response']]],
-  ['set_5fstatic_5ffile_5finfo_5funsafe_14',['set_static_file_info_unsafe',['../structcrow_1_1response.html#a7182dc3f150a76f3ef8a19d3a21f5685',1,'crow::response']]],
+  ['set_5fstatic_5ffile_5finfo_5funsafe_14',['set_static_file_info_unsafe',['../structcrow_1_1response.html#ab7f953a9d8d0dcd00261af5121a96bdc',1,'crow::response']]],
   ['size_15',['size',['../classcrow_1_1json_1_1wvalue.html#a1ded929c63fcb6e3c53be38e9b54c672',1,'crow::json::wvalue']]],
   ['socket_16',['socket',['../classcrow_1_1_connection.html#a4e1e6e41ec0fbf059c93fae2b9738a19',1,'crow::Connection::socket()'],['../structcrow_1_1_socket_adaptor.html#a41fbd5c8e046163bb50e793f5decfda6',1,'crow::SocketAdaptor::socket()']]],
   ['ssl_5fchainfile_17',['ssl_chainfile',['../classcrow_1_1_crow.html#a5db312a2a72f76be1f040eacaf387787',1,'crow::Crow']]],

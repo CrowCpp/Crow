@@ -13,7 +13,7 @@ var structcrow_1_1response =
     [ "redirect_perm", "structcrow_1_1response.html#a9e87a17c3cf8b434fd2a64a9b3d4b675", null ],
     [ "set_header", "structcrow_1_1response.html#ab2b9a9b9795fa6330bd47b66a716cb0b", null ],
     [ "set_static_file_info", "structcrow_1_1response.html#a53a9d396455de4120d9d7a1b9e414c98", null ],
-    [ "set_static_file_info_unsafe", "structcrow_1_1response.html#a7182dc3f150a76f3ef8a19d3a21f5685", null ],
+    [ "set_static_file_info_unsafe", "structcrow_1_1response.html#ab7f953a9d8d0dcd00261af5121a96bdc", null ],
     [ "body", "structcrow_1_1response.html#ae9f3cc153eac05954f1f4e599527892d", null ],
     [ "code", "structcrow_1_1response.html#aabc1f9b3264b8c5a2d05dcb409e8ff3f", null ],
     [ "compressed", "structcrow_1_1response.html#af87163fd1c7e18650c7691e07f58c7de", null ],
