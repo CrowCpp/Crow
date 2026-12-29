@@ -176,6 +176,14 @@ namespace crow
             {
                 if (boundary.empty())
                     throw bad_request("Empty boundary in multipart message");
+                // RFC 2046 section 5.1.1 limits the boundary to 70 characters.
+                // Rejecting longer values also bounds the cost of scanning the
+                // body for the delimiter: with an attacker-chosen boundary of
+                // tens of kilobytes (the header size limit) and a body made of
+                // near-matches, the naive substring search in parse_body()
+                // degrades to O(body * boundary).
+                if (boundary.size() > 70)
+                    throw bad_request("Multipart boundary exceeds 70 characters");
                 parse_body(req.body);
             }
 
