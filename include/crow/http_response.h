@@ -354,10 +354,6 @@ namespace crow
                     // "dir.png/LICENSE") is not taken as an extension, and
                     // it handles the platform's path separator.
                     std::string extension = std::filesystem::path(path).extension().string();
-                    if (!extension.empty() && extension.front() == '.')
-                    {
-                        extension.erase(extension.begin());
-                    }
 
                     if (extension.empty())
                     {
@@ -365,6 +361,10 @@ namespace crow
                     }
                     else
                     {
+                        if (extension.front() == '.')
+                        {
+                            extension.erase(extension.begin());
+                        }
                         this->add_header("Content-Type", get_mime_type(extension));
                     }
                 }
