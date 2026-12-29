@@ -2269,6 +2269,39 @@ TEST_CASE("multipart_boundary_followed_by_parameters")
         CHECK(multipart::message(req).dump() == test_string);
     }
 } // multipart_boundary_followed_by_parameters
+TEST_CASE("multipart_boundary_length_limit")
+{
+    // RFC 2046 section 5.1.1 limits the boundary to 70 characters.  Longer
+    // attacker-chosen boundaries make the delimiter scan in parse_body()
+    // quadratic in (body size * boundary length) on near-match input, so
+    // both parsers must reject them; a 70-character boundary stays valid.
+    const std::string boundary70(70, 'x');
+    const std::string boundary71(71, 'x');
+    const auto make_body = [](const std::string& boundary) {
+        return "--" + boundary +
+               "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--" +
+               boundary + "--\r\n";
+    };
+
+    {
+        request req;
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary70);
+        req.body = make_body(boundary70);
+        multipart::message msg(req);
+        CHECK(msg.parts.size() == 1);
+        CHECK(msg.parts[0].body == "hello");
+        multipart::message_view msg_view(req);
+        CHECK(msg_view.parts.size() == 1);
+        CHECK(msg_view.parts[0].body == "hello");
+    }
+    {
+        request req;
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary71);
+        req.body = make_body(boundary71);
+        CHECK_THROWS_AS(multipart::message(req), bad_request);
+        CHECK_THROWS_AS(multipart::message_view(req), bad_request);
+    }
+} // multipart_boundary_length_limit
 
 TEST_CASE("send_file")
 {
@@ -2764,6 +2797,47 @@ TEST_CASE("keepalive_compressed_flag_applies_to_one_response")
 
     app.stop();
 } // keepalive_compressed_flag_applies_to_one_response
+
+// Regression test for #848: compressed = false was lost when the handler returned the response by value.
+TEST_CASE("compressed_flag_kept_on_returned_response")
+{
+    SimpleApp app;
+
+    const std::string text(512, 'a');
+
+    CROW_ROUTE(app, "/plain")
+    ([&]() {
+        response res(text);
+        res.compressed = false;
+        return res;
+    });
+
+    CROW_ROUTE(app, "/compress")
+    ([&]() {
+        return response(text);
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).use_compression(compression::algorithm::GZIP).run_async();
+    app.wait_for_server_start();
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /plain HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+        auto resp = c.receive();
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Encoding") == std::string::npos);
+    }
+
+    {
+        HttpClient c(LOCALHOST_ADDRESS, 45451);
+        c.send("GET /compress HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+        auto resp = c.receive();
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.find("Content-Encoding: gzip") != std::string::npos);
+    }
+
+    app.stop();
+} // compressed_flag_kept_on_returned_response
 #endif
 
 TEST_CASE("catchall")
@@ -3431,6 +3505,33 @@ TEST_CASE("reset_connections_do_not_crash_workers")
     CHECK(counter.crashes() == 0);
 } // reset_connections_do_not_crash_workers
 
+TEST_CASE("response_ended_after_handler_returned")
+{
+    // The handler returns without ending the response, and the response is ended
+    // later on the connection's io_context, as in a long poll (issue #1311).
+    SimpleApp app;
+    CROW_ROUTE(app, "/")
+    ([](const crow::request& req, crow::response& res) {
+        asio::post(*req.io_context, [&res] {
+            res.end("ended later");
+        });
+    });
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(0).run_async();
+    app.wait_for_server_start();
+
+    // HTTP/1.1 keeps the connection open after the response, HTTP/1.0 closes it.
+    for (const std::string request : {"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                                      "GET / HTTP/1.0\r\n\r\n"})
+    {
+        HttpClient client(LOCALHOST_ADDRESS, app.port());
+        client.send(request);
+        const std::string response = client.receive();
+        CHECK(response.find("200 OK") != std::string::npos);
+        CHECK(response.find("ended later") != std::string::npos);
+    }
+    app.stop();
+} // response_ended_after_handler_returned
+
 TEST_CASE("timeout")
 {
     auto test_timeout = [](const std::uint8_t timeout) {
@@ -3661,6 +3762,51 @@ TEST_CASE("chunk_extension_rejects_bare_lf")
       "\r\n");
     CHECK(res.find("200 OK") == std::string::npos);
     CHECK(smuggled_hits == 0);
+
+    app.stop();
+}
+
+TEST_CASE("duplicate_host_header_is_rejected")
+{
+    SimpleApp app;
+    std::atomic<int> handler_hits{0};
+    CROW_ROUTE(app, "/")
+    ([&] {
+        handler_hits++;
+        return "A";
+    });
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+
+    app.wait_for_server_start();
+
+    // Two Host headers leave the authority ambiguous, so the request must not reach the router.
+    auto res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                                   "GET / HTTP/1.1\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    // Header names are case-insensitive, so this is the same duplicate.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.1\r\nhost: first.example\r\nHOST: second.example\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    // A missing Host header is rejected by the same check.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451, "GET / HTTP/1.1\r\n\r\n");
+    CHECK(res.find("400 Bad Request") != std::string::npos);
+
+    CHECK(handler_hits == 0);
+
+    // A single Host header is still served.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.1\r\nhost: first.example\r\n\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(handler_hits == 1);
+
+    // The requirement is HTTP/1.1 only, so an HTTP/1.0 request is left alone.
+    res = HttpClient::request(LOCALHOST_ADDRESS, 45451,
+                              "GET / HTTP/1.0\r\nhost: first.example\r\nhost: second.example\r\n\r\n");
+    CHECK(res.find("200 OK") != std::string::npos);
+    CHECK(handler_hits == 2);
 
     app.stop();
 }

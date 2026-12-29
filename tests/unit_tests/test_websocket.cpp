@@ -695,6 +695,111 @@ TEST_CASE("websocket_subprotocols", "[websocket]")
     app.stop();
 }
 
+TEST_CASE("websocket_subprotocols_without_whitespace", "[websocket]")
+{
+    static std::string http_message =
+      "GET /ws HTTP/1.1\r\n"
+      "Connection: keep-alive, Upgrade\r\n"
+      "upgrade: websocket\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Protocol: someprotocol,myprotocol\r\n"
+      "Sec-WebSocket-Version: 13\r\n"
+      "Host: localhost\r\n"
+      "\r\n";
+
+    static websocket::connection* connection = nullptr;
+    static bool connected{false};
+
+    SimpleApp app;
+
+    CROW_WEBSOCKET_ROUTE(app, "/ws")
+      .subprotocols({"anotherprotocol", "myprotocol"})
+      .onopen([&](websocket::connection& con) {
+          connected = true;
+          connection = &con;
+      })
+      .onclose([&](websocket::connection&, const std::string&, uint16_t) {});
+
+    app.validate();
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+    asio::io_context ic;
+
+    asio::ip::tcp::socket c(ic);
+    c.connect(asio::ip::tcp::endpoint(
+      asio::ip::make_address(LOCALHOST_ADDRESS), 45451));
+
+    char buf[2048];
+
+    //----------Handshake----------
+    {
+        std::fill_n(buf, 2048, 0);
+        c.send(asio::buffer(http_message));
+
+        c.receive(asio::buffer(buf, 2048));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(connected);
+        CHECK(connection->get_subprotocol() == "myprotocol");
+        CHECK(std::string(buf).find("Sec-WebSocket-Protocol: myprotocol\r\n") != std::string::npos);
+    }
+
+    app.stop();
+}
+
+TEST_CASE("websocket_unmatched_subprotocol_is_refused", "[websocket]")
+{
+    static std::string http_message =
+      "GET /ws HTTP/1.1\r\n"
+      "Connection: keep-alive, Upgrade\r\n"
+      "upgrade: websocket\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Protocol: unsupportedprotocol\r\n"
+      "Sec-WebSocket-Version: 13\r\n"
+      "Host: localhost\r\n"
+      "\r\n";
+
+    static bool accepted{false};
+    static bool connected{false};
+
+    SimpleApp app;
+
+    CROW_WEBSOCKET_ROUTE(app, "/ws")
+      .subprotocols({"myprotocol"})
+      .onaccept([&](const crow::request&, void**) {
+          accepted = true;
+          return true;
+      })
+      .onopen([&](websocket::connection&) {
+          connected = true;
+      })
+      .onclose([&](websocket::connection&, const std::string&, uint16_t) {});
+
+    app.validate();
+
+    auto _ = app.bindaddr(LOCALHOST_ADDRESS).port(45451).run_async();
+    app.wait_for_server_start();
+    asio::io_context ic;
+
+    asio::ip::tcp::socket c(ic);
+    c.connect(asio::ip::tcp::endpoint(
+      asio::ip::make_address(LOCALHOST_ADDRESS), 45451));
+
+    //----------Handshake----------
+    {
+        c.send(asio::buffer(http_message));
+
+        bool closed = false;
+        const std::string received = read_until_closed(c, closed);
+        CHECK(closed);
+        CHECK(received.empty());
+        CHECK_FALSE(accepted);
+        CHECK_FALSE(connected);
+    }
+
+    app.stop();
+}
+
 TEST_CASE("mirror_websocket_subprotocols", "[websocket]")
 {
     static std::string http_message = 

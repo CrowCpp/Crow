@@ -174,7 +174,8 @@ namespace crow
 
             if (req_.check_version(1, 1)) // HTTP/1.1
             {
-                if (!req_.headers.count("host"))
+                // exactly one Host header field line is required, more than one leaves the authority ambiguous (RFC 9112 3.2)
+                if (req_.headers.count("host") != 1)
                 {
                     is_invalid_request = true;
                     res = response(400);
