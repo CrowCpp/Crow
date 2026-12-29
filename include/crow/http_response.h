@@ -359,13 +359,13 @@ namespace crow
                         extension = path.substr(last_dot + 1);
                     }
 
-                    if (!extension.empty())
+                    if (extension.empty())
                     {
-                        this->add_header("Content-Type", get_mime_type(extension));
+                        this->add_header("Content-Type", "text/plain");
                     }
                     else
                     {
-                        this->add_header("Content-Type", "text/plain");
+                        this->add_header("Content-Type", get_mime_type(extension));
                     }
                 }
                 else
