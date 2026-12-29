@@ -44,7 +44,10 @@ namespace crow
             switch (self->header_building_state)
             {
                 case 0:
-                    if (!self->header_value.empty())
+                    // flush the previous header, which is complete at this point. An empty
+                    // field value is legal (RFC 9110 5.5), so the field name is what decides
+                    // whether there is a header to store.
+                    if (!self->header_field.empty())
                     {
                         self->req.headers.emplace(std::move(self->header_field), std::move(self->header_value));
                     }
