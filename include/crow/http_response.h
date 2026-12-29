@@ -1,5 +1,6 @@
 #pragma once
 #include <cctype>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <ios>
@@ -84,7 +85,7 @@ namespace crow
         {
             // Here we simply check that the candidate type starts with
             // a valid parent type, and has at least one character afterwards.
-            static constexpr std::array<std::string, 10> valid_parent_types = {
+            static const std::array<std::string, 10> valid_parent_types = {
               "application/", "audio/", "font/", "example/",
               "image/", "message/", "model/", "multipart/",
               "text/", "video/"};
@@ -348,15 +349,14 @@ namespace crow
 
                 if (content_type.empty())
                 {
-                    // Only a dot in the file name itself starts an extension;
-                    // a dot in a directory name (e.g. "dir.png/LICENSE") does not.
-                    std::size_t last_slash = path.find_last_of("/\\");
-                    std::size_t last_dot = path.find_last_of('.');
-                    std::string extension;
-                    if (last_dot != std::string::npos &&
-                        (last_slash == std::string::npos || last_dot > last_slash + 1))
+                    // std::filesystem::path::extension() only looks at the
+                    // file name, so a dot in a directory name (e.g.
+                    // "dir.png/LICENSE") is not taken as an extension, and
+                    // it handles the platform's path separator.
+                    std::string extension = std::filesystem::path(path).extension().string();
+                    if (!extension.empty() && extension.front() == '.')
                     {
-                        extension = path.substr(last_dot + 1);
+                        extension.erase(extension.begin());
                     }
 
                     if (extension.empty())
