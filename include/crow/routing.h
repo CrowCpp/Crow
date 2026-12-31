@@ -1584,7 +1584,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             std::vector<Blueprint*> bps_found;
             get_found_bp(found.blueprint_indices, blueprints_, bps_found);
             if (!bps_found.empty()) {
-                for (size_t i = bps_found.size() - 1; i > 0; i--)
+                for (size_t i = bps_found.size(); i-- > 0;)
                 {
                     if (bps_found[i]->catchall_rule().has_handler()) {
                         return bps_found[i]->catchall_rule();
@@ -1601,7 +1601,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             std::vector<Blueprint*> bps_found;
             get_found_bp(found.blueprint_indices, blueprints_, bps_found);
             if (!bps_found.empty()) {
-                for (size_t i = bps_found.size() - 1; i > 0; i--) {
+                for (size_t i = bps_found.size(); i-- > 0;) {
                     if (bps_found[i]->catchall_rule().has_handler()) {
 #ifdef CROW_ENABLE_DEBUG
                         return std::string("Redirected to Blueprint \"" + bps_found[i]->prefix() + "\" Catchall rule");
