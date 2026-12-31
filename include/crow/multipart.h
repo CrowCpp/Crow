@@ -197,14 +197,21 @@ namespace crow
               headers(req.headers),
               boundary(get_boundary(get_header_value("Content-Type")))
             {
-                if (!boundary.empty())
+                if (boundary.empty())
                 {
-                    content_type = "multipart/form-data; boundary=" + boundary;
-                    parse_body(req.body);
+                    throw bad_request("Empty boundary in multipart message");
+                } 
+                else if (boundary.size() > 70)
+                {
+                    // RFC 2046 section 5.1.1 limits the boundary to 70
+                    // characters; see message_view for the scanning-cost
+                    // rationale.
+                    throw bad_request("Multipart boundary exceeds 70 characters");
                 }
                 else
                 {
-                    throw bad_request("Empty boundary in multipart message");
+                    content_type = "multipart/form-data; boundary=" + boundary;
+                    parse_body(req.body);
                 }
             }
 
@@ -212,21 +219,26 @@ namespace crow
             void parse_body(std::string body)
             {
                 std::string delimiter = dd + boundary;
+                // Scan with an offset instead of erasing the consumed prefix:
+                // erase(0, n) memmoves the whole remaining body for every
+                // part, which is O(parts * body) for many small parts.
+                std::string_view body(body_);
 
                 // TODO(EDev): Exit on error
                 while (body != (crlf))
                 {
                     size_t found = body.find(delimiter);
-                    if (found == std::string::npos)
+                    if (found == std::string_view::npos)
                     {
                         // did not find delimiter; probably an ill-formed body; throw to indicate the issue to user
                         throw bad_request("Unable to find delimiter in multipart message. Probably ill-formed body");
                     }
-                    std::string section = body.substr(0, found);
+                    std::string section(body.substr(0, found));
 
                     // +2 is the CRLF.
                     // We don't check it and delete it so that the same delimiter can be used for The last delimiter (--delimiter--CRLF).
-                    body.erase(0, found + delimiter.length() + 2);
+                    const size_t consumed = found + delimiter.length() + 2;
+                    body.remove_prefix(consumed <= body.size() ? consumed : body.size());
                     if (!section.empty()) {
                         part parsed_section(parse_section(section));
                         const auto section_params_headers = get_header_object(

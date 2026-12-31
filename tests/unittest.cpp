@@ -187,6 +187,70 @@ TEST_CASE("QueryStringKeptOutOfUrlAcrossReads")
     }
 } // QueryStringKeptOutOfUrlAcrossReads
 
+TEST_CASE("EmptyRequestHeaderValueIsKept")
+{
+    // Minimal handler satisfying the HTTPParser Handler interface.
+    struct Handler
+    {
+        void handle_url() {}
+        void handle_header() {}
+        void handle() {}
+    };
+
+    // An empty field value is legal, so the header has to reach req.headers like
+    // any other. Before the fix it was dropped unless it happened to be the last
+    // header of the block.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nX-Empty:\r\nX-Next: 1\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("X-Empty") == 1u);
+        CHECK(parser.req.get_header_value("X-Empty") == "");
+        CHECK(parser.req.get_header_value("X-Next") == "1");
+        CHECK(parser.req.get_header_value("Host") == "x");
+    }
+
+    // A value made only of optional whitespace is the same case.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nX-Blank: \t \r\nX-Next: 1\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("X-Blank") == 1u);
+        CHECK(parser.req.get_header_value("X-Blank") == "");
+        CHECK(parser.req.get_header_value("X-Next") == "1");
+    }
+
+    // Consecutive empty values, with the headers around them keeping their own.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nX-E1:\r\nX-E2:\r\nAuthorization: tok\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("X-E1") == 1u);
+        CHECK(parser.req.headers.count("X-E2") == 1u);
+        CHECK(parser.req.get_header_value("Authorization") == "tok");
+    }
+
+    // The count a duplicate-header check sees must not depend on which of the two
+    // lines carries the empty value.
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nCookie:\r\nCookie: a=1\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("Cookie") == 2u);
+    }
+    {
+        Handler h;
+        HTTPParser<Handler> parser(&h);
+        const std::string req = "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1\r\nCookie:\r\n\r\n";
+        CHECK(parser.feed(req.data(), static_cast<int>(req.size())));
+        CHECK(parser.req.headers.count("Cookie") == 2u);
+    }
+} // EmptyRequestHeaderValueIsKept
+
 TEST_CASE("ParameterTagging")
 {
     static_assert(black_magic::is_valid("<int><int><int>"), "valid url");
@@ -2275,6 +2339,40 @@ TEST_CASE("multipart_boundary_content_type_parameters")
     }
 } // multipart_boundary_content_type_parameters
 
+TEST_CASE("multipart_boundary_length_limit")
+{
+    // RFC 2046 section 5.1.1 limits the boundary to 70 characters.  Longer
+    // attacker-chosen boundaries make the delimiter scan in parse_body()
+    // quadratic in (body size * boundary length) on near-match input, so
+    // both parsers must reject them; a 70-character boundary stays valid.
+    const std::string boundary70(70, 'x');
+    const std::string boundary71(71, 'x');
+    const auto make_body = [](const std::string& boundary) {
+        return "--" + boundary +
+               "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--" +
+               boundary + "--\r\n";
+    };
+
+    {
+        request req;
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary70);
+        req.body = make_body(boundary70);
+        multipart::message msg(req);
+        CHECK(msg.parts.size() == 1);
+        CHECK(msg.parts[0].body == "hello");
+        multipart::message_view msg_view(req);
+        CHECK(msg_view.parts.size() == 1);
+        CHECK(msg_view.parts[0].body == "hello");
+    }
+    {
+        request req;
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary71);
+        req.body = make_body(boundary71);
+        CHECK_THROWS_AS(multipart::message(req), bad_request);
+        CHECK_THROWS_AS(multipart::message_view(req), bad_request);
+    }
+} // multipart_boundary_length_limit
+
 TEST_CASE("send_file")
 {
 
@@ -3287,6 +3385,71 @@ TEST_CASE("blueprint_catchall_oob")
     CHECK(404 == res.code);
     CHECK("global catchall" == res.body);
 }
+
+// Regression test for #569: Trie::find moved the blueprint index vector out
+// when it reached the end of the URL and popped an index after every child
+// it tried, even when that child had not pushed one. A 404 under a nested
+// blueprint then lost the blueprint's indices and fell back to the global
+// catchall instead of the blueprint's own.
+TEST_CASE("blueprint_catchall_after_param_routes")
+{
+    SimpleApp app;
+    Blueprint parent("parent_bp");
+    Blueprint child("child_bp");
+
+    CROW_BP_ROUTE(child, "/<int>/x")
+    ([](int) {
+        return "int";
+    });
+    CROW_BP_ROUTE(child, "/<string>/y")
+    ([](const std::string&) {
+        return "string";
+    });
+    CROW_BP_CATCHALL_ROUTE(child)
+    ([]() {
+        return response(200, "child catchall");
+    });
+
+    parent.register_blueprint(child);
+    app.register_blueprint(parent);
+
+    CROW_CATCHALL_ROUTE(app)
+    ([](crow::response& res) {
+        res.code = 404;
+        res.body = "global catchall";
+        res.end();
+    });
+
+    app.add_blueprint();
+    app.add_static_dir();
+    app.validate();
+
+    auto get = [&app](const std::string& url) {
+        request req;
+        response res;
+        req.url = url;
+        app.handle_full(req, res);
+        return res;
+    };
+
+    // "1" matches both <int> and <string>, and neither route continues with "/z".
+    auto res = get("/parent_bp/child_bp/1/z");
+    CHECK(200 == res.code);
+    CHECK("child catchall" == res.body);
+
+    // The URL ends on the <string> node, which has no rule of its own.
+    res = get("/parent_bp/child_bp/abc");
+    CHECK(200 == res.code);
+    CHECK("child catchall" == res.body);
+
+    res = get("/parent_bp/child_bp/1/x");
+    CHECK(200 == res.code);
+    CHECK("int" == res.body);
+
+    res = get("/parent_bp/child_bp/1/y");
+    CHECK(200 == res.code);
+    CHECK("string" == res.body);
+} // blueprint_catchall_after_param_routes
 
 TEST_CASE("exception_handler")
 {
