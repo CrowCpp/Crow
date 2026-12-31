@@ -40,7 +40,7 @@ namespace crow
             {
                 return headers.find(key)->second;
             }
-            static O empty;
+            const static O empty;
             return empty;
         }
 
@@ -216,7 +216,7 @@ namespace crow
             }
 
         private:
-            void parse_body(std::string body)
+            void parse_body(std::string body_)
             {
                 std::string delimiter = dd + boundary;
                 // Scan with an offset instead of erasing the consumed prefix:
