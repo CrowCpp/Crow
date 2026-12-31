@@ -349,6 +349,7 @@ namespace crow
 
         query_string& operator=(const query_string& qs)
         {
+            if (this == &qs) return *this;
             url_ = qs.url_;
             key_value_pairs_.clear();
             for (auto p : qs.key_value_pairs_)
@@ -360,12 +361,14 @@ namespace crow
 
         query_string& operator=(query_string&& qs) noexcept
         {
+            if (this == &qs) return *this;
+            const char* old_data = qs.url_.c_str();
             key_value_pairs_ = std::move(qs.key_value_pairs_);
-            char* old_data = (char*)qs.url_.c_str();
             url_ = std::move(qs.url_);
+            char* new_data = &url_[0];
             for (auto& p : key_value_pairs_)
             {
-                p += (char*)url_.c_str() - old_data;
+                p = new_data + (p - old_data);
             }
             return *this;
         }

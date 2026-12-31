@@ -1,10 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <limits>
 #include <utility>
 #include <tuple>
-#include <unordered_map>
 #include <memory>
 #include <vector>
 #include <algorithm>
@@ -105,7 +103,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             added_ = true;
         }
 
-        bool is_added()
+        bool is_added() const
         {
             return added_;
         }
@@ -140,7 +138,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         }
 #endif
 
-        uint64_t get_methods()
+        uint64_t get_methods() const
         {
             return methods_;
         }
@@ -352,7 +350,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
     {
     public:
         /// @cond SKIP
-        CatchallRule() {}
+        CatchallRule() =default;
 
         template<typename Func>
         typename std::enable_if<black_magic::CallHelper<Func, black_magic::S<>>::value, void>::type
@@ -410,7 +408,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             handler_ = std::move(f);
         }
         /// @endcond
-        bool has_handler()
+        bool has_handler() const
         {
             return (handler_ != nullptr);
         }
@@ -536,7 +534,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
         /// \brief Set functor that process a client request to start a WebSocket.
         ///     The required interface is:
-        ///         const crow::request& conn, std::optional<crow::response>& response, void** userData)
+        ///         (const crow::request& conn, std::optional<crow::response>& response, void** userData)
         ///
         /// \param callback Functor to set.
         ///
@@ -822,11 +820,10 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         };
 
 
-        Trie()
-        {}
+        Trie() = default;
 
-        /// Check whether or not the trie is empty.
-        bool is_empty()
+        /// Check whether the trie is empty.
+        bool is_empty() const
         {
             return head_.children.empty();
         }
@@ -948,7 +945,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             //if the function was called on a node at the end of the string (the last recursion), return the nodes rule index, and whatever params were passed to the function
             if (pos == req_url.size())
             {
-                found_BP = std::move(*blueprints);
                 return routing_handle_result{node.rule_index, *blueprints, *params};
             }
 
@@ -974,7 +970,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 auto ret = find(req_url, child, eptr - req_url.data(), params, blueprints);
                                 update_found(ret);
                                 params->int_params.pop_back();
-                                if (!blueprints->empty()) blueprints->pop_back();
+                                if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                             }
                         }
                     }
@@ -995,7 +991,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 auto ret = find(req_url, child, eptr - req_url.data(), params, blueprints);
                                 update_found(ret);
                                 params->uint_params.pop_back();
-                                if (!blueprints->empty()) blueprints->pop_back();
+                                if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                             }
                         }
                     }
@@ -1016,7 +1012,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                                 auto ret = find(req_url, child, eptr - req_url.data(), params, blueprints);
                                 update_found(ret);
                                 params->double_params.pop_back();
-                                if (!blueprints->empty()) blueprints->pop_back();
+                                if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                             }
                         }
                     }
@@ -1038,7 +1034,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                             auto ret = find(req_url, child, epos, params, blueprints);
                             update_found(ret);
                             params->string_params.pop_back();
-                            if (!blueprints->empty()) blueprints->pop_back();
+                            if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                         }
                     }
 
@@ -1054,7 +1050,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                             auto ret = find(req_url, child, epos, params, blueprints);
                             update_found(ret);
                             params->string_params.pop_back();
-                            if (!blueprints->empty()) blueprints->pop_back();
+                            if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                         }
                     }
                 }
@@ -1068,13 +1064,13 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                         if (child.blueprint_index != INVALID_BP_ID) blueprints->push_back(child.blueprint_index);
                         auto ret = find(req_url, child, pos + fragment.size(), params, blueprints);
                         update_found(ret);
-                        if (!blueprints->empty()) blueprints->pop_back();
+                        if (child.blueprint_index != INVALID_BP_ID) blueprints->pop_back();
                     }
                 }
             }
 
             if (!found_fragment)
-                found_BP = std::move(*blueprints);
+                found_BP = *blueprints;
 
             return routing_handle_result{found, found_BP, match_params}; //Called after all the recursions have been done
         }
@@ -1207,7 +1203,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             all_rules_ = other.all_rules_;
         }
 */
-        Blueprint(Blueprint&& value)
+        Blueprint(Blueprint&& value) noexcept
         {
             *this = std::move(value);
         }
@@ -1226,12 +1222,12 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             return *this;
         }
 
-        bool operator==(const Blueprint& value)
+        bool operator==(const Blueprint& value) const
         {
             return value.prefix() == prefix_;
         }
 
-        bool operator!=(const Blueprint& value)
+        bool operator!=(const Blueprint& value) const
         {
             return value.prefix() != prefix_;
         }

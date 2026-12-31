@@ -184,7 +184,7 @@ namespace crow
             if (b == 0)
                 return a == 0;
             int sa = a % 6;
-            int sb = a % 6;
+            int sb = b % 6;
             if (sa == 5) sa = 4;
             if (sb == 5) sb = 4;
             if (sa != sb)
