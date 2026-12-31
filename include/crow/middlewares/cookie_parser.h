@@ -243,34 +243,27 @@ namespace crow
 
             const std::string_view cookies_sv = req.get_header_value("Cookie");
 
+            // cookie-string is a ';' separated list of cookie-pairs (RFC 6265 4.2.1),
+            // so a pair has to be delimited before its '=' is looked for
             size_t pos = 0;
-            while (pos < cookies_sv.size())
+            while (pos <= cookies_sv.size())
             {
-                const size_t pos_equal = cookies_sv.find('=', pos);
-                if (pos_equal == std::string_view::npos) {
-                    break;
-                }
-
-                std::string_view name_sv = cookies_sv.substr(pos, pos_equal - pos);
-                name_sv = utility::trim(name_sv);
-
-                pos = pos_equal + 1;
-                if (pos == cookies_sv.size()) {
-                    break;
-                }
-
                 const size_t pos_semicolon = cookies_sv.find(';', pos);
-                std::string_view value_sv;
+                const size_t pair_end = pos_semicolon == std::string_view::npos ?
+                                          cookies_sv.size() :
+                                          pos_semicolon;
+                const std::string_view pair_sv = cookies_sv.substr(pos, pair_end - pos);
+                pos = pair_end + 1;
 
-                if (pos_semicolon == std::string_view::npos) {
-                     value_sv = cookies_sv.substr(pos);
-                     pos = cookies_sv.size();
-                } else {
-                     value_sv = cookies_sv.substr(pos, pos_semicolon - pos);
-                     pos = pos_semicolon + 1;
+                // a pair without '=' is no cookie-pair, skip it instead of letting it
+                // consume the pairs that follow it
+                const size_t pos_equal = pair_sv.find('=');
+                if (pos_equal == std::string_view::npos) {
+                    continue;
                 }
 
-                value_sv = utility::trim(value_sv);
+                const std::string_view name_sv = utility::trim(pair_sv.substr(0, pos_equal));
+                std::string_view value_sv = utility::trim(pair_sv.substr(pos_equal + 1));
 
                 if (!value_sv.empty() && value_sv.front() == '"' && value_sv.back() == '"')
                 {
