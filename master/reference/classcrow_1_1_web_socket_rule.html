@@ -143,7 +143,7 @@ self_t &amp;&#160;</td><td class="memItemRight" valign="bottom"><b>subprotocols<
 <tr class="memitem:a5f80c41d2566bbb0e915b4620401f34f template"><td class="memItemLeft" align="right" valign="top">self_t &amp;&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="#a5f80c41d2566bbb0e915b4620401f34f">onerror</a> (Func f)</td></tr>
 <tr class="memdesc:a5f80c41d2566bbb0e915b4620401f34f"><td class="mdescLeft">&#160;</td><td class="mdescRight">Set functor that process an error on this WebSocket. The required interface is: void(crow::websocket::connection&amp; conn, const std::string&amp; error_message).  <br /></td></tr>
 <tr class="memitem:a5c9bedacdb693641ef92debbf725fe55" id="r_a5c9bedacdb693641ef92debbf725fe55"><td class="memItemLeft" align="right" valign="top">self_t &amp;&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="#a5c9bedacdb693641ef92debbf725fe55">onaccept</a> (std::function&lt; void(const <a class="el" href="structcrow_1_1request.html">crow::request</a> &amp;, std::optional&lt; <a class="el" href="structcrow_1_1response.html">crow::response</a> &gt; &amp;, void **)&gt; &amp;&amp;callback)</td></tr>
-<tr class="memdesc:a5c9bedacdb693641ef92debbf725fe55"><td class="mdescLeft">&#160;</td><td class="mdescRight">Set functor that process a client request to start a WebSocket. The required interface is: const <a class="el" href="structcrow_1_1request.html" title="An HTTP request.">crow::request</a>&amp; conn, std::optional&lt;crow::response&gt;&amp; response, void** userData).  <br /></td></tr>
+<tr class="memdesc:a5c9bedacdb693641ef92debbf725fe55"><td class="mdescLeft">&#160;</td><td class="mdescRight">Set functor that process a client request to start a WebSocket. The required interface is: (const <a class="el" href="structcrow_1_1request.html" title="An HTTP request.">crow::request</a>&amp; conn, std::optional&lt;crow::response&gt;&amp; response, void** userData).  <br /></td></tr>
 <tr class="memitem:aa128ca9dee46f1d6246ad0c3d5f389e2" id="r_aa128ca9dee46f1d6246ad0c3d5f389e2"><td class="memItemLeft" align="right" valign="top">self_t &amp;&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="#aa128ca9dee46f1d6246ad0c3d5f389e2">onaccept</a> (std::function&lt; bool(const <a class="el" href="structcrow_1_1request.html">crow::request</a> &amp;, void **)&gt; &amp;&amp;callback)</td></tr>
 <tr class="memdesc:aa128ca9dee46f1d6246ad0c3d5f389e2"><td class="mdescLeft">&#160;</td><td class="mdescRight">Set functor that process a client request to start a WebSocket. The required interface is (<b>without response</b>): const <a class="el" href="structcrow_1_1request.html" title="An HTTP request.">crow::request</a>&amp; conn, void** userData).  <br /></td></tr>
 <tr class="memitem:a88c782e8f7de236562799b314f88f28f" id="r_a88c782e8f7de236562799b314f88f28f"><td class="memItemLeft" align="right" valign="top"><a id="a88c782e8f7de236562799b314f88f28f" name="a88c782e8f7de236562799b314f88f28f"></a>
@@ -153,12 +153,12 @@ self_t &amp;&#160;</td><td class="memItemRight" valign="bottom"><b>mirrorprotoco
 &#160;</td><td class="memItemRight" valign="bottom"><b>BaseRule</b> (std::string rule)</td></tr>
 <tr class="memitem:a6505ff5bab4172129fbc5e8da646b804 inherit pub_methods_classcrow_1_1_base_rule" id="r_a6505ff5bab4172129fbc5e8da646b804"><td class="memItemLeft" align="right" valign="top">
 void&#160;</td><td class="memItemRight" valign="bottom"><b>set_added</b> ()</td></tr>
-<tr class="memitem:adbb7c2c6d0c750d83168d051c7b52557 inherit pub_methods_classcrow_1_1_base_rule" id="r_adbb7c2c6d0c750d83168d051c7b52557"><td class="memItemLeft" align="right" valign="top">
-bool&#160;</td><td class="memItemRight" valign="bottom"><b>is_added</b> ()</td></tr>
+<tr class="memitem:a986a5f8db9fba73bd9a456b7682a997a inherit pub_methods_classcrow_1_1_base_rule" id="r_a986a5f8db9fba73bd9a456b7682a997a"><td class="memItemLeft" align="right" valign="top">
+bool&#160;</td><td class="memItemRight" valign="bottom"><b>is_added</b> () const</td></tr>
 <tr class="memitem:a4c36eddaa2be13eb3b3b8be7b2882c7b inherit pub_methods_classcrow_1_1_base_rule" id="r_a4c36eddaa2be13eb3b3b8be7b2882c7b"><td class="memItemLeft" align="right" valign="top">
 std::unique_ptr&lt; BaseRule &gt;&#160;</td><td class="memItemRight" valign="bottom"><b>upgrade</b> ()</td></tr>
-<tr class="memitem:a2aaa1e4a8142e95fee673f80d8c8eb1f inherit pub_methods_classcrow_1_1_base_rule" id="r_a2aaa1e4a8142e95fee673f80d8c8eb1f"><td class="memItemLeft" align="right" valign="top">
-uint64_t&#160;</td><td class="memItemRight" valign="bottom"><b>get_methods</b> ()</td></tr>
+<tr class="memitem:a51aef55e612c38f30f0b9df055ca7375 inherit pub_methods_classcrow_1_1_base_rule" id="r_a51aef55e612c38f30f0b9df055ca7375"><td class="memItemLeft" align="right" valign="top">
+uint64_t&#160;</td><td class="memItemRight" valign="bottom"><b>get_methods</b> () const</td></tr>
 <tr class="memitem:adea69ae04c498740b73408455197d6a0 inherit pub_methods_classcrow_1_1_base_rule" id="r_adea69ae04c498740b73408455197d6a0"><td class="memTemplParams" colspan="2">
 template&lt;typename F&gt; </td></tr>
 <tr class="memitem:adea69ae04c498740b73408455197d6a0 inherit pub_methods_classcrow_1_1_base_rule template"><td class="memItemLeft" align="right" valign="top">void&#160;</td><td class="memItemRight" valign="bottom"><b>foreach_method</b> (F f)</td></tr>
@@ -424,7 +424,7 @@ template&lt;typename <a class="el" href="namespacecrow.html#ab93b42929a9113b865d
 </table>
 </div><div class="memdoc">
 
-<p>Set functor that process a client request to start a WebSocket. The required interface is: const <a class="el" href="structcrow_1_1request.html" title="An HTTP request.">crow::request</a>&amp; conn, std::optional&lt;crow::response&gt;&amp; response, void** userData). </p>
+<p>Set functor that process a client request to start a WebSocket. The required interface is: (const <a class="el" href="structcrow_1_1request.html" title="An HTTP request.">crow::request</a>&amp; conn, std::optional&lt;crow::response&gt;&amp; response, void** userData). </p>
 <dl class="params"><dt>Parameters</dt><dd>
   <table class="params">
     <tr><td class="paramname">callback</td><td>Functor to set. </td></tr>
