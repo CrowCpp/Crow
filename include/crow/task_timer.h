@@ -137,10 +137,6 @@ namespace crow
 
                 for (const auto& task : finished_tasks)
                     tasks_.erase(task);
-
-                // If no task is currently scheduled, reset the issued ids back
-                // to 0.
-                if (tasks_.empty()) highest_id_ = 0;
             }
 
             void tick_handler(const error_code& ec)
@@ -160,7 +156,8 @@ namespace crow
             std::map<identifier_type, std::pair<time_type, task_type>> tasks_;
 
             // A continuously increasing number to be issued to threads to
-            // identify them. If no tasks are scheduled, it will be reset to 0.
+            // identify them. It is never reset, so an identifier a caller still
+            // holds after its task ran or was cancelled is never handed out again.
             identifier_type highest_id_{0};
             std::chrono::milliseconds tick_length_ms_;
             uint8_t default_timeout_{5};
