@@ -78,6 +78,27 @@ TEST_CASE( "malformed percent encoding - trailing percent" )
     REQUIRE(true); // Test passes if no crash/sanitizer error
 }
 
+TEST_CASE( "pop functions remove encoded and valueless keys" )
+{
+    using keys = std::vector<std::string>;
+
+    crow::query_string qs( "params?a%20b=1&z=9&a+b=2&foo" );
+    REQUIRE( std::string( qs.pop( "a b" ) ) == "1" );
+    REQUIRE( qs.keys() == keys{ "z", "a+b", "foo" } );
+    REQUIRE( std::string( qs.pop( "a b" ) ) == "2" );
+    REQUIRE( qs.pop( "foo" ) != nullptr );
+    REQUIRE( qs.keys() == keys{ "z" } );
+
+    crow::query_string list( "params?a+b[]=1&z=9&a%20b%5B%5D=2&c+d=3" );
+    REQUIRE( list.pop_list( "a b" ).size() == 2 );
+    REQUIRE( list.pop_list( "c d", false ).size() == 1 );
+    REQUIRE( list.keys() == keys{ "z" } );
+
+    crow::query_string dict( "params?page%5Bsize%5D=3&page[num]=7&page%5bx%5d=1&page=a[b]&pages[size]=9" );
+    REQUIRE( dict.pop_dict( "page" ).count( "size" ) == 1 );
+    REQUIRE( dict.keys() == keys{ "page", "pages[size]" } );
+}
+
 TEST_CASE( "qs_scanvalue truncates and terminates a value longer than the buffer" )
 {
     char val[8];
