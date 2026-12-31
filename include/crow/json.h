@@ -116,59 +116,14 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             Double_precision_floating_point
         };
 
-        class rvalue;
-        rvalue load(const char* data, size_t size);
-
         namespace detail
         {
-            /// A read string implementation with comparison functionality.
+            /// A view of a read string with comparison functionality. The text belongs to the rvalue it was read from.
             struct r_string
             {
                 r_string(){}
                 r_string(char* s, char* e):
                   s_(s), e_(e){}
-                ~r_string()
-                {
-                    if (owned_)
-                        delete[] s_;
-                }
-
-                r_string(const r_string& r)
-                {
-                    *this = r;
-                }
-
-                r_string(r_string&& r)
-                {
-                    *this = std::move(r);
-                }
-
-                r_string& operator=(r_string&& r)
-                {
-                    if (this == &r)
-                        return *this;
-
-                    if (owned_)
-                        delete[] s_;
-
-                    s_ = r.s_;
-                    e_ = r.e_;
-                    owned_ = r.owned_;
-                    if (r.owned_)
-                        r.owned_ = 0;
-                    return *this;
-                }
-
-                r_string& operator=(const r_string& r)
-                {
-                    if (this == &r)
-                        return *this;
-
-                    s_ = r.s_;
-                    e_ = r.e_;
-                    owned_ = 0;
-                    return *this;
-                }
 
                 operator std::string() const
                 {
@@ -183,9 +138,8 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 using iterator = const char*;
                 using const_iterator = const char*;
 
-                char* s_;         ///< Start.
-                mutable char* e_; ///< End.
-                uint8_t owned_{0};
+                char* s_{nullptr};         ///< Start.
+                mutable char* e_{nullptr}; ///< End.
                 friend std::ostream& operator<<(std::ostream& os, const r_string& s)
                 {
                     os << static_cast<std::string>(s);
@@ -193,14 +147,6 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 }
 
             private:
-                void force(char* s, size_t length)
-                {
-                    s_ = s;
-                    e_ = s_ + length;
-                    owned_ = 1;
-                }
-                friend rvalue crow::json::load(const char* data, size_t size);
-
                 friend bool operator==(const r_string& l, const r_string& r);
                 friend bool operator==(const std::string& l, const r_string& r);
                 friend bool operator==(const r_string& l, const std::string& r);
@@ -329,7 +275,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             {
             }
             rvalue(type t) noexcept:
-              lsize_{}, lremain_{}, t_{t}
+              t_{t}
             {
             }
             rvalue(type t, char* s, char* e) noexcept:
@@ -339,9 +285,10 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             }
 
             rvalue(const rvalue& r):
-              start_(r.start_), end_(r.end_), key_(r.key_), t_(r.t_), nt_(r.nt_), option_(r.option_)
+              text_(new char[r.text_size()])
             {
-                copy_l(r);
+                char* text = text_.get();
+                copy_from(r, text);
             }
 
             rvalue(rvalue&& r) noexcept
@@ -351,13 +298,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             rvalue& operator=(const rvalue& r)
             {
-                start_ = r.start_;
-                end_ = r.end_;
-                key_ = r.key_;
-                t_ = r.t_;
-                nt_ = r.nt_;
-                option_ = r.option_;
-                copy_l(r);
+                *this = rvalue(r); // copy first, r can be a part of this value
                 return *this;
             }
             rvalue& operator=(rvalue&& r) noexcept
@@ -365,12 +306,20 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 start_ = r.start_;
                 end_ = r.end_;
                 key_ = std::move(r.key_);
+                text_ = std::move(r.text_);
                 l_ = std::move(r.l_);
                 lsize_ = r.lsize_;
                 lremain_ = r.lremain_;
                 t_ = r.t_;
                 nt_ = r.nt_;
                 option_ = r.option_;
+                if (text_ && this != &r)
+                {
+                    // r gave its text away and must not point to it anymore
+                    r.start_ = r.end_ = nullptr;
+                    r.key_ = detail::r_string();
+                    r.t_ = type::Null;
+                }
                 return *this;
             }
 
@@ -783,14 +732,45 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             {
                 option_ |= cached_bit;
             }
-            void copy_l(const rvalue& r)
+
+            /// The size of the buffer copy_from() needs for this value and everything in it.
+            size_t text_size() const
             {
-                if (r.t() != type::Object && r.t() != type::List)
-                    return;
-                lsize_ = r.lsize_;
-                lremain_ = 0;
-                l_.reset(new rvalue[lsize_]);
-                std::copy(r.begin(), r.end(), begin());
+                size_t size = key_.size() + 1;
+                if (start_)
+                    size += end_ - start_ + 2;
+                if (l_)
+                {
+                    for (uint32_t i = 0; i < lsize_; i++)
+                        size += l_[i].text_size();
+                }
+                return size;
+            }
+
+            /// Copies r and everything in it, writes the text to the buffer and moves `text` behind it.
+            void copy_from(const rvalue& r, char*& text)
+            {
+                t_ = r.t();
+                nt_ = r.nt_;
+                option_ = r.option_;
+                key_.s_ = text;
+                key_.e_ = text = std::copy(r.key_.begin(), r.key_.end(), text);
+                *text++ = 0;
+                if (r.start_)
+                {
+                    // the byte before a string tells unescape() whether there is work to do
+                    *text++ = t_ == type::String ? r.start_[-1] : '\0';
+                    start_ = text;
+                    end_ = text = std::copy(r.start_, r.end_, text);
+                    *text++ = 0;
+                }
+                if (r.l_)
+                {
+                    lsize_ = r.lsize_;
+                    l_.reset(new rvalue[lsize_]);
+                    for (uint32_t i = 0; i < lsize_; i++)
+                        l_[i].copy_from(r.l_[i], text);
+                }
             }
 
             void emplace_back(rvalue&& v)
@@ -834,13 +814,14 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     nt_ = num_type::Unsigned_integer;
             }
 
-            mutable char* start_;
-            mutable char* end_;
+            mutable char* start_{nullptr};
+            mutable char* end_{nullptr};
             detail::r_string key_;
             std::unique_ptr<rvalue[]> l_;
-            uint32_t lsize_;
-            uint16_t lremain_;
-            type t_;
+            std::unique_ptr<char[]> text_; ///< The text of this value and everything in it, only set in a loaded or copied value.
+            uint32_t lsize_{0};
+            uint16_t lremain_{0};
+            type t_{type::Null};
             num_type nt_{num_type::Null};
             mutable uint8_t option_{0};
 
@@ -1340,14 +1321,11 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         }
         inline rvalue load(const char* data, size_t size)
         {
-            char* s = new char[size + 1];
-            memcpy(s, data, size);
-            s[size] = 0;
-            auto ret = load_nocopy_internal(s, size);
-            if (ret)
-                ret.key_.force(s, size);
-            else
-                delete[] s;
+            std::unique_ptr<char[]> text(new char[size + 1]);
+            memcpy(text.get(), data, size);
+            text[size] = 0;
+            auto ret = load_nocopy_internal(text.get(), size);
+            ret.text_ = std::move(text);
             return ret;
         }
 

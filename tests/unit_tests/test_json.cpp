@@ -629,20 +629,6 @@ static crow::json::wvalue getValue(int i){
      return crow::json::wvalue(i);
 }
 
-// Creates an owned r_string from a copy of the text so the tests can
-// verify ownership transfer without depending on the lifetime of the original buffer.
-static crow::json::detail::r_string makeOwnedRString(const char* text)
-{
-    const size_t text_length = std::strlen(text);
-    char* buffer = new char[text_length + 1];
-    std::memcpy(buffer, text, text_length + 1);
-
-    crow::json::detail::r_string r_string_object(buffer, buffer + text_length);
-    r_string_object.owned_ = 1;
-
-    return r_string_object;
-}
-
 TEST_CASE("json Incorrect move of wvalue class #953", "[json]")
 {
     {
@@ -658,57 +644,157 @@ TEST_CASE("json Incorrect move of wvalue class #953", "[json]")
     }
 }
 
-// Verifies that r_string correctly transfers ownership when it is moved.
+static_assert(std::is_trivially_copyable<json::detail::r_string>::value, "an r_string does not own its text");
+static_assert(std::is_nothrow_move_constructible<json::rvalue>::value && std::is_nothrow_move_assignable<json::rvalue>::value, "moving an rvalue does not copy its text");
+
+// Verifies that rvalue correctly transfers its text when it is moved.
 // This protects against leaks and double-frees in move construction, move assignment,
 // and self-move assignment.
-TEST_CASE("json r_string move ownership transfer #1199", "[json]")
+TEST_CASE("json rvalue move ownership transfer #1199", "[json]")
 {
-    constexpr const char* kTestTextAlpha = "alpha";
-    constexpr const char* kTestTextBeta= "beta";
-    constexpr const char* kTestTextOld = "old";
-    constexpr const char* kTestTextSelf = "self";
-
-    // Move construction should keep the owned buffer pointer and clear ownership
-    // on the moved-from object.
+    // Move construction should keep the text buffer, and the moved-from value
+    // must not touch it anymore.
     SECTION("move constructor transfers ownership")
     {
-        crow::json::detail::r_string source_rstring_object = makeOwnedRString(kTestTextAlpha);
-        const char* source_rstring_s_ = source_rstring_object.s_;
-        crow::json::detail::r_string moved_rstring_obj(std::move(source_rstring_object));
+        json::rvalue source = json::load("\"alpha\"");
+        const char* source_text = source.s().begin();
+        {
+            const json::rvalue moved(std::move(source));
+            CHECK(moved.s().begin() == source_text);
+            CHECK(moved.s() == "alpha");
+            json::rvalue copy(moved);
+            const json::rvalue moved_copy(std::move(copy));
+            CHECK(moved_copy.s() == "alpha");
+            CHECK(std::strcmp(moved_copy.s().begin(), "alpha") == 0);
+            CHECK(json::rvalue(copy).t() == json::type::Null);
+        }
 
-        CHECK(moved_rstring_obj.s_ == source_rstring_s_);
-        CHECK(moved_rstring_obj.owned_ == 1);
-        CHECK(source_rstring_object.owned_ == 0);
-        CHECK(std::string(moved_rstring_obj) == kTestTextAlpha);
+        CHECK(source.t() == json::type::Null);
+        CHECK_THROWS(source.s());
+        CHECK(json::rvalue(source).t() == json::type::Null);
+        source = json::load("\"used again\"");
+        CHECK(json::rvalue(source).s() == "used again");
     }
 
-    // Move assignment should release the destination's old buffer and take
-    // ownership from the source object.
+    // Move assignment should release the destination's old text and take
+    // the text of the source.
     SECTION("move assignment transfers ownership")
     {
-        crow::json::detail::r_string source_rstring_object = makeOwnedRString(kTestTextBeta);
-        const char* source_rstring_s_ = source_rstring_object.s_;
-        crow::json::detail::r_string destination_rstring_object = makeOwnedRString(kTestTextOld);
-        destination_rstring_object = std::move(source_rstring_object);
+        json::rvalue source = json::load("\"beta\"");
+        const char* source_text = source.s().begin();
+        json::rvalue destination = json::load("\"old\"");
+        destination = std::move(source);
 
-        CHECK(destination_rstring_object.s_ == source_rstring_s_);
-        CHECK(destination_rstring_object.owned_ == 1);
-        CHECK(source_rstring_object.owned_ == 0);
-        CHECK(std::string(destination_rstring_object) == kTestTextBeta);
+        CHECK(destination.s().begin() == source_text);
+        CHECK(destination.s() == "beta");
+        destination = json::load("\"new\"");
+        CHECK(json::rvalue(source).t() == json::type::Null);
     }
 
-    // Self-move assignment must be a no-op so the object keeps its buffer and
-    // does not free memory it still points to.
+    // Self-move assignment must keep the text.
     SECTION("self move assignment is a no operation")
     {
-        crow::json::detail::r_string rstring_object = makeOwnedRString(kTestTextSelf);
-        const char* rstring_object_s_ = rstring_object.s_;
-        auto* self = &rstring_object;
-        *self = std::move(rstring_object);
+        json::rvalue value = json::load("[\"self\"]");
+        const char* text = value[0].s().begin();
+        auto& same = value;
+        value = std::move(same);
 
-        CHECK(rstring_object.s_ == rstring_object_s_);
-        CHECK(rstring_object.owned_ == 1);
-        CHECK(std::string(rstring_object) == kTestTextSelf);
+        CHECK(value[0].s().begin() == text);
+        CHECK(json::rvalue(value)[0].s() == "self");
+    }
+
+    SECTION("a value can be loaded again and again")
+    {
+        json::rvalue value;
+        for (int i = 0; i < 3; i++)
+        {
+            value = json::load("{\"number\":" + std::to_string(i) + "}");
+            CHECK(value["number"].i() == i);
+        }
+        value = json::load("{\"number\"");
+        CHECK(value.error());
+    }
+}
+
+TEST_CASE("json copied rvalue has its own text #374", "[json]")
+{
+    const std::string text = R"([{"na\\me":"a\\tb \u0041\"","n":-12,"list":["x\\\\y",[]]},null])";
+    const auto check_first = [](const json::rvalue& first) {
+        CHECK(first["na\\me"].s() == "a\\tb A\"");
+        CHECK(first["n"].i() == -12);
+        CHECK(first["list"][0].s() == "x\\\\y");
+        CHECK(first["list"][1].size() == 0);
+    };
+
+    SECTION("original and copies can all be read")
+    {
+        const auto original = json::load(text);
+        const json::rvalue copy(original);
+        check_first(original[0]);
+        check_first(copy[0]);
+
+        const json::rvalue copy_of_read_value(original);
+        check_first(copy_of_read_value[0]);
+    }
+
+    SECTION("copies outlive the original")
+    {
+        const auto elements = json::load(text).lo();
+        check_first(elements.at(0));
+        CHECK(elements.at(1).t() == json::type::Null);
+
+        json::rvalue assigned = json::load("[\"old\"]");
+        {
+            const auto original = json::load(text);
+            assigned = original;
+        }
+        check_first(assigned[0]);
+    }
+
+    SECTION("a value can be replaced by itself or by one of its elements")
+    {
+        auto x = json::load(text);
+        const auto& self = x;
+        x = self;
+        check_first(x[0]);
+        x = self[0];
+        x = self["list"];
+        CHECK(std::string(x.key()) == "list");
+        CHECK(x[0].s() == "x\\\\y");
+    }
+
+    SECTION("numbers and values without text can be copied")
+    {
+        const auto number = json::load("1");
+        CHECK(json::rvalue(number).nt() == json::num_type::Unsigned_integer);
+        const json::rvalue no_text(json::type::Number);
+        CHECK(json::rvalue(no_text).t() == json::type::Number);
+
+        auto x = json::load(text);
+        const auto moved = std::move(x);
+        CHECK(json::rvalue(x).t() == json::type::Null);
+        check_first(moved[0]);
+    }
+
+    SECTION("an element with its own text can be copied and moved out")
+    {
+        auto list = json::load("[1,2]");
+        list.begin()[0] = json::load("\"own\"");
+        const json::rvalue copy(list);
+        const auto moved = std::move(list.begin()[0]);
+        CHECK(copy[0].s() == "own");
+        CHECK(moved.s() == "own");
+        const json::rvalue rest(list);
+        CHECK(rest[0].t() == json::type::Null);
+        CHECK(rest[1].i() == 2);
+
+        auto object = json::load("{\"a\":1,\"b\":2}");
+        object.begin()[0] = json::rvalue(object["a"]);
+        const auto member = std::move(object.begin()[0]);
+        CHECK(member.key() == std::string("a"));
+        CHECK(object.begin()[0].key().size() == 0);
+        CHECK_FALSE(object.has("a"));
+        CHECK(object["b"].i() == 2);
     }
 }
 
