@@ -1384,22 +1384,22 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 throw std::runtime_error("blueprint \"" + blueprint.prefix_ + "\" already exists in router");
         }
 
-        void get_recursive_child_methods(Blueprint* blueprint, std::vector<HTTPMethod>& methods)
+        static void get_recursive_child_methods(const Blueprint& blueprint, std::vector<HTTPMethod>& methods)
         {
             //we only need to deal with children if the blueprint has absolutely no methods (meaning its index won't be added to the trie)
-            if (blueprint->static_dir_.empty() && blueprint->all_rules_.empty())
+            if (blueprint.static_dir_.empty() && blueprint.all_rules_.empty())
             {
-                for (Blueprint* bp : blueprint->blueprints_)
+                for (Blueprint* bp : blueprint.blueprints_)
                 {
-                    get_recursive_child_methods(bp, methods);
+                    get_recursive_child_methods(*bp, methods);
                 }
             }
-            else if (!blueprint->static_dir_.empty())
+            else if (!blueprint.static_dir_.empty())
                 methods.emplace_back(HTTPMethod::Get);
-            for (auto& rule : blueprint->all_rules_)
+            for (auto& rule : blueprint.all_rules_)
             {
                 rule->foreach_method([&methods](unsigned method) {
-                    HTTPMethod method_final = static_cast<HTTPMethod>(method);
+                    auto method_final = static_cast<HTTPMethod>(method);
                     if (std::find(methods.begin(), methods.end(), method_final) == methods.end())
                         methods.emplace_back(method_final);
                 });
@@ -1424,7 +1424,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 if (blueprint->static_dir_ == "" && blueprint->all_rules_.empty())
                 {
                     std::vector<HTTPMethod> methods;
-                    get_recursive_child_methods(blueprint, methods);
+                    get_recursive_child_methods(*blueprint, methods);
                     for (HTTPMethod x : methods)
                     {
                         int method_index = static_cast<int>(x);
