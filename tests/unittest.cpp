@@ -3390,6 +3390,80 @@ TEST_CASE("blueprint_catchall_after_param_routes")
     CHECK("string" == res.body);
 } // blueprint_catchall_after_param_routes
 
+// Regression test for #714: Router::get_catch_all (and get_error) walked the
+// found blueprints with `i > 0`, so the blueprint at index 0 -- a top-level
+// blueprint -- was never checked. A 404 under a top-level blueprint therefore
+// fell through to the global catchall (or to a plain 404 when there was no
+// global catchall), while a nested blueprint's catchall worked because it
+// sits at index 1 or deeper.
+TEST_CASE("blueprint_catchall_top_level")
+{
+    auto run_case = [](bool global_first, bool with_global) {
+        SimpleApp app;
+        Blueprint bp("bp");
+
+        auto global_catchall = [&app]() {
+            CROW_CATCHALL_ROUTE(app)
+            ([](crow::response& res) {
+                res.code = 404;
+                res.body = "global catchall";
+                res.end();
+            });
+        };
+
+        if (global_first && with_global)
+            global_catchall();
+
+        CROW_BP_ROUTE(bp, "/hello")
+        ([]() {
+            return "hello";
+        });
+        CROW_BP_CATCHALL_ROUTE(bp)
+        ([](crow::response& res) {
+            res.code = 404;
+            res.body = "blueprint catchall";
+            res.end();
+        });
+        app.register_blueprint(bp);
+
+        if (!global_first && with_global)
+            global_catchall();
+
+        app.add_blueprint();
+        app.add_static_dir();
+        app.validate();
+
+        auto get = [&app](const std::string& url) {
+            request req;
+            response res;
+            req.url = url;
+            app.handle_full(req, res);
+            return res;
+        };
+
+        auto res = get("/bp/hello");
+        CHECK(200 == res.code);
+        CHECK("hello" == res.body);
+
+        // The top-level blueprint's own catchall handles its 404s,
+        // whichever order the catchalls were registered in.
+        res = get("/bp/nope");
+        CHECK(404 == res.code);
+        CHECK("blueprint catchall" == res.body);
+
+        if (with_global)
+        {
+            res = get("/elsewhere");
+            CHECK(404 == res.code);
+            CHECK("global catchall" == res.body);
+        }
+    };
+
+    run_case(true, true);   // global catchall registered first
+    run_case(false, true);  // blueprint registered first
+    run_case(false, false); // no global catchall at all
+} // blueprint_catchall_top_level
+
 TEST_CASE("exception_handler")
 {
     SimpleApp app;
