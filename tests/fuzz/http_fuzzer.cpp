@@ -4,7 +4,7 @@
 
 struct DummyHandler {
     void handle_url() {}
-    void handle_header() {}
+    int handle_header() { return 0; }
     void handle() {}
     size_t stream_threshold() { return 1024*1024; }
 };
@@ -31,9 +31,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     DummyHandler dummy;
     crow::HTTPParser<DummyHandler> parser(&dummy);
-    
-    if (parser.feed(reinterpret_cast<const char*>(data), size)) {
-        parser.done();
+
+    // Connection::do_read() calls parser_.done() unconditionally, even when
+    // feed() fails, so keep the same sequence here.
+    bool complete = parser.feed(reinterpret_cast<const char*>(data), size);
+    parser.done();
+    if (complete) {
         crow::response res;
         app.handle_full(parser.req, res);
     }
